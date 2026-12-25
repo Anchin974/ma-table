@@ -1,3 +1,5 @@
+/* Écriture d'une clé Upstash, SANS date d'expiration.
+   value null : suppression, autorisée uniquement pour les sauvegardes. */
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -13,20 +15,23 @@ export default async function handler(req, res) {
   var value = req.body && req.body.value;
   if (!key) return res.status(400).json({ error: "Parametre key manquant" });
 
+  var remove = value === null || value === undefined;
+  if (remove && String(key).indexOf("matable_bkp_") !== 0) {
+    return res.status(400).json({ error: "Valeur vide refusee" });
+  }
+
   try {
-    // SET direct avec EX (90 jours)
-    var payload = JSON.stringify(value);
-    var response = await fetch(url + "/set/" + encodeURIComponent(key) + "?EX=7776000", {
+    var response = await fetch(url + (remove ? "/del/" : "/set/") + encodeURIComponent(key), {
       method: "POST",
-      headers: {
-        Authorization: "Bearer " + token,
-        "Content-Type": "application/json"
-      },
-      body: payload
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: remove ? undefined : JSON.stringify(value)
     });
     var data = await response.json();
-    return res.status(200).json({ ok: data.result === "OK" });
+    if (!response.ok || data.error || (!remove && data.result !== "OK")) {
+      return res.status(502).json({ error: "Upstash: " + (data.error || response.status) });
+    }
+    return res.status(200).json({ ok: true });
   } catch (err) {
-    return res.status(500).json({ error: "Erreur KV: " + err.message });
+    return res.status(502).json({ error: "Erreur KV: " + err.message });
   }
 }
