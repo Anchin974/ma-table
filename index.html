@@ -44,6 +44,96 @@ var AISLE_EMOJI = {"Fruits & Légumes":"🥦","Viandes & Poissons":"🥩","Produ
 var DAYS  = ["Lundi","Mardi","Mercredi","Jeudi","Vendredi","Samedi","Dimanche"];
 var MEALS = ["Petit-déj","Déjeuner","Dîner"];
 var CAT_RECIPES = ["Viande","Végétarien","Poisson","Entrée","Dessert"];
+/* ─── RECHERCHE ET ÉTIQUETTES DES RECETTES ──────────────────── */
+var TAG_FAMILIES = [
+  {name:"Type de plat", tags:["Cari et rougail","Plat mijoté","Sauté et wok","Grillade et four","Vapeur","Grains","Brèdes","Riz et pâtes","Beignets et fritures","Gratin","Soupe et bouillon","Salade et achards","Sandwich et tarte","Gâteau et sucrerie"]},
+  {name:"Ingrédient principal", tags:["Porc","Boeuf","Agneau et veau","Volaille","Poisson","Crevettes","Oeufs","Fromage","Légumes","Fruits"]},
+  {name:"Cuisine", tags:["Réunion","Métropole","Asie","Méditerranée"]},
+  {name:"Occasion", tags:["Semaine","Dimanche","Apéro","Goûter","Fête"]}
+];
+var ALL_TAGS = TAG_FAMILIES.reduce(function(l, f) { return l.concat(f.tags); }, []);
+var EMPTY_FILTER = {q:"", cat:"Tous", fav:false, safe:false, max:0, tags:[], by:[], from:[], sort:"az"};
+var SORTS = [["az","A-Z"],["note","Mieux notées"],["temps","Plus rapides"],["recent","Ajoutées récemment"]];
+function norm(s) {
+  return String(s || "").toLowerCase().replace(/œ/g, "oe").replace(/æ/g, "ae").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+}
+/* Mot cherché : le pluriel est ignoré (« oeufs » trouve « oeuf ») */
+function searchWords(q) {
+  return norm(q).split(" ").filter(Boolean).map(function(w) { return w.length > 3 ? w.replace(/[sx]$/, "") : w; });
+}
+/* Durée en minutes, même si l'IA a écrit « 35 minutes » ou « 1h30 » */
+function recMin(r) {
+  if (typeof r.time === "number") return r.time;
+  var s = String(r.time || "");
+  var h = s.match(/(\d+)\s*h(?:eures?)?\s*(\d*)/i);
+  if (h) return (+h[1]) * 60 + (+h[2] || 0);
+  return parseInt(s, 10) || 0;
+}
+function recCat(r) {
+  var n = norm(r.category);
+  return CAT_RECIPES.find(function(c) { return norm(c) === n; }) || "Autres";
+}
+/* « Mala, d'après X » et « IA par Mala » sont regroupés sous « Mala » */
+function recAuthor(r) {
+  return String(r.createdBy || "").replace(/^\s*(by|ia par)\s+/i, "").split(/,\s*d['’]après/i)[0].trim() || "Non précisé";
+}
+function recOrigin(r) {
+  if (r.source && r.source.name && r.source.name.trim()) return r.source.name.trim();
+  if (/^r_(ai|chat)_/.test(r.id) || /^\s*ia par/i.test(r.createdBy || "")) return "Créée avec l'IA";
+  if (DEFAULT_RECIPES.some(function(d) { return d.id === r.id; })) return "Recettes de départ";
+  return "Non précisée";
+}
+var recIndex = new WeakMap();
+function recWords(r) {
+  var x = recIndex.get(r);
+  if (!x) {
+    x = {title: " " + norm(r.name), all: " " + norm([r.name, r.category, r.createdBy, recAuthor(r), recOrigin(r)].concat(r.tags || [], (r.ingredients || []).map(function(i) { return i.name; })).join(" "))};
+    recIndex.set(r, x);
+  }
+  return x;
+}
+function recNote(r) {
+  var v = Object.values(r.ratings || {});
+  return v.length ? v.reduce(function(a, b) { return a + b; }, 0) / v.length : 0;
+}
+/* Dans une même famille : l'un OU l'autre ; entre familles : ET */
+function filterRecipes(recipes, f, favorites, hasAlert) {
+  var words = searchWords(f.q);
+  var groups = TAG_FAMILIES.map(function(fam) { return f.tags.filter(function(x) { return fam.tags.indexOf(x) >= 0; }); });
+  groups.push(f.tags.filter(function(x) { return ALL_TAGS.indexOf(x) < 0; }));
+  groups = groups.filter(function(g) { return g.length > 0; });
+  function inTitle(r) { var w = recWords(r).title; return words.length > 0 && words.every(function(x) { return w.indexOf(" " + x) >= 0; }) ? 1 : 0; }
+  var pos = new Map();
+  recipes.forEach(function(r, i) { pos.set(r, i); });
+  return recipes.filter(function(r) {
+    if (f.cat !== "Tous" && recCat(r) !== f.cat) return false;
+    if (f.fav && !favorites[r.id]) return false;
+    if (f.safe && hasAlert(r)) return false;
+    if (f.max && (!recMin(r) || recMin(r) > f.max)) return false;
+    if (f.by.length && f.by.indexOf(recAuthor(r)) < 0) return false;
+    if (f.from.length && f.from.indexOf(recOrigin(r)) < 0) return false;
+    if (!groups.every(function(g) { return g.some(function(x) { return (r.tags || []).indexOf(x) >= 0; }); })) return false;
+    var w = recWords(r).all;
+    return words.every(function(x) { return w.indexOf(" " + x) >= 0; });
+  }).sort(function(a, b) {
+    var d = 0;
+    if (f.sort === "note") d = recNote(b) - recNote(a);
+    else if (f.sort === "temps") d = (recMin(a) || 99999) - (recMin(b) || 99999);
+    else if (f.sort === "recent") d = pos.get(b) - pos.get(a);
+    else d = inTitle(b) - inTitle(a);
+    return d || a.name.localeCompare(b.name, "fr");
+  });
+}
+/* Recette venant de l'IA : durée, catégorie et étiquettes remises au format de l'app */
+function cleanAiRecipe(rec) {
+  var cat = recCat(rec);
+  return Object.assign({}, rec, {
+    time: recMin(rec),
+    category: cat === "Autres" ? rec.category : cat,
+    tags: (Array.isArray(rec.tags) ? rec.tags : []).filter(function(x) { return ALL_TAGS.indexOf(x) >= 0; })
+  });
+}
+
 var CAT_COLORS = {"Viande":"#c0392b","Végétarien":"#27ae60","Poisson":"#2980b9","Entrée":"#e67e22","Dessert":"#8e44ad"};
 
 var TITLE_TEXTURES = {
@@ -747,7 +837,7 @@ function inpStyle(t) {
 
 /* ═══════════════════════════════════════════════════════════════ */
 /* ─── AI RECIPE SYSTEM PROMPT ────────────────────────────────── */
-var AI_RECIPE_PROMPT = "Tu es un assistant culinaire. Reponds uniquement avec du JSON valide sans markdown. Format: {name, emoji, time, servings, category, allergens, ingredients:[{name,qty,unit}], steps:[string]}";
+var AI_RECIPE_PROMPT = "Tu es un assistant culinaire. Reponds uniquement avec du JSON valide sans markdown. Format: {name, emoji, time, servings, category, allergens, tags, ingredients:[{name,qty,unit}], steps:[string]}. time: nombre entier de minutes. category: exactement une valeur parmi " + CAT_RECIPES.join(", ") + ". allergens: valeurs parmi " + ["Gluten","Lactose","Oeufs","Fruits à coque","Arachides","Soja","Poisson","Crustacés"].join(", ") + ". tags: 2 a 5 valeurs parmi " + ALL_TAGS.join(", ") + ".";
 var AI_CHAT_SYSTEM = [
   'Tu es un assistant culinaire chaleureux qui aide a saisir des recettes.',
   'Pose des questions courtes pour obtenir: nom, nb personnes, temps prep+cuisson, ingredients (quantites+unites), etapes.',
@@ -756,7 +846,7 @@ var AI_CHAT_SYSTEM = [
   'puis sur la ligne suivante le JSON: ',
   '{"name":"...","emoji":"...","time":75,"servings":4,',
   '"category":"Viande ou Vegetarien ou Poisson ou Entree ou Dessert",',
-  '"allergens":[],"ingredients":[{"name":"...","qty":1,"unit":"..."}],',
+  '"allergens":[],"tags":["2 a 5 valeurs parmi ' + ALL_TAGS.join(", ") + '"],"ingredients":[{"name":"...","qty":1,"unit":"..."}],',
   '"steps":["etape 1","etape 2"]}'
 ].join(' ');
 
@@ -1170,15 +1260,14 @@ function App() {
   var _syncStatus = useState("idle"); var syncStatus = _syncStatus[0]; var setSyncStatus = _syncStatus[1];
   var _notif = useState(null); var notif = _notif[0]; var setNotif = _notif[1];
   var _picker = useState(null); var picker = _picker[0]; var setPicker = _picker[1];
-  var _pickerFilter = useState("Tous"); var pickerFilter = _pickerFilter[0]; var setPickerFilter = _pickerFilter[1];
+  var _pickF = useState(EMPTY_FILTER); var pickF = _pickF[0]; var setPickF = _pickF[1];
   var _cellMenu = useState(null); var cellMenu = _cellMenu[0]; var setCellMenu = _cellMenu[1]; // {day,meal,r}
   var _cellPriceEdit = useState(null); var cellPriceEdit = _cellPriceEdit[0]; var setCellPriceEdit = _cellPriceEdit[1]; // {catId,name,unit,ingUnit,price,tempPrice}
   var _selRec = useState(null); var selRec = _selRec[0]; var setSelRec = _selRec[1];
   var _newRec = useState(null); var newRec = _newRec[0]; var setNewRec = _newRec[1];
   var _ingFocusIdx = useState(null); var ingFocusIdx = _ingFocusIdx[0]; var setIngFocusIdx = _ingFocusIdx[1];
-  var _recSearch = useState(""); var recSearch = _recSearch[0]; var setRecSearch = _recSearch[1];
-  var _recFilter = useState("Tous"); var recFilter = _recFilter[0]; var setRecFilter = _recFilter[1];
-  var _recFavOnly = useState(false); var recFavOnly = _recFavOnly[0]; var setRecFavOnly = _recFavOnly[1];
+  var _recF = useState(EMPTY_FILTER); var recF = _recF[0]; var setRecF = _recF[1];
+
   var _favorites = useState({}); var favorites = _favorites[0]; var setFavorites = _favorites[1];
   var _listTemplates = useState([]); var listTemplates = _listTemplates[0]; var setListTemplates = _listTemplates[1];
   var _templatesOpen = useState(false); var templatesOpen = _templatesOpen[0]; var setTemplatesOpen = _templatesOpen[1];
@@ -1857,12 +1946,9 @@ function App() {
   var filtCatSorted = filtCat.slice().sort(function(a,b){ return a.name.localeCompare(b.name, "fr"); });
   var catByAisle = filtCatSorted.reduce(function(g,c){ var a=c.aisle; if(!g[a])g[a]=[]; g[a].push(c); return g; }, {});
 
-  var filtRec = recipes.filter(function(r){
-    var catOk = recFilter==="Tous" || r.category===recFilter;
-    var searchOk = !recSearch.trim() || r.name.toLowerCase().indexOf(recSearch.toLowerCase()) >= 0;
-    var favOk = !recFavOnly || !!favorites[r.id];
-    return catOk && searchOk && favOk;
-  }).sort(function(a,b){ return a.name.localeCompare(b.name, "fr"); });
+  var filtRec = filterRecipes(recipes, recF, favorites, hasAlert);
+  var pickRec = picker ? filterRecipes(recipes, pickF, favorites, hasAlert) : [];
+
   var todayKey = dayKey(new Date());
 
   if (loadState === "loading") {
@@ -2092,7 +2178,7 @@ function App() {
                       <div key={meal}>
                         <div onClick={function(){
                           if (r) { setCellMenu({day:dk,meal:meal,r:r}); }
-                          else { setPicker({day:dk,meal:meal}); setPickerFilter("Tous"); }
+                          else { setPicker({day:dk,meal:meal}); setPickF(EMPTY_FILTER); }
                         }} style={{background:r?MEAL_COLORS[meal]:t.s1,borderRadius:10,padding:"6px 8px",minHeight:46,cursor:"pointer",border:r?"none":"1.5px dashed "+t.s1,boxShadow:r?("0 3px 10px "+MEAL_COLORS[meal]+"55"):nSmI(t),boxShadow:r?neuI(t):neu(t),display:"flex",alignItems:"center",gap:5,borderLeft:r?"3px solid "+(MEAL_COLORS[meal]||t.acc):"3px solid transparent",border:isToday?"1.5px solid "+t.acc+"66":wa?"1.5px solid "+WARN+"66":r?"1.5px solid "+t.acc2+"55":"1.5px solid transparent"}}>
                           {r ? (
                             <span style={{display:"flex",flexDirection:"column",flex:1}}>
@@ -2138,24 +2224,9 @@ function App() {
               <span style={{marginLeft:"auto",fontSize:18,color:t.text3}}>›</span>
             </div>
           </div>
-          <div style={{display:"flex",gap:8,marginBottom:12}}>
-            <input style={Object.assign({},inpStyle(t),{flex:1})} placeholder="🔍 Rechercher..." value={recSearch} onChange={function(e){setRecSearch(e.target.value);}}/>
-            {recSearch && <button onClick={function(){setRecSearch("");}} style={{background:"none",border:"none",cursor:"pointer",color:t.text3,fontSize:18}}>×</button>}
-          </div>
-          <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12}}>
-            <button onClick={function(){setRecFavOnly(function(v){return !v;});}}
-              style={{flexShrink:0,background:recFavOnly?t.acc:t.bg,border:"none",borderRadius:20,padding:"5px 11px",cursor:"pointer",
-                fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:12,
-                color:recFavOnly?"#fff":t.text2,boxShadow:recFavOnly?nSmI(t):nSm(t)}}>
-              {"♥ Favoris"}
-              {Object.keys(favorites).length>0 && <span style={{marginLeft:4,background:recFavOnly?"rgba(255,255,255,0.3)":t.acc,color:recFavOnly?"#fff":"#fff",borderRadius:10,padding:"0 5px",fontSize:10}}>{Object.keys(favorites).length}</span>}
-            </button>
-            {["Tous"].concat(CAT_RECIPES).map(function(cat){
-              return React.createElement("button", {key:cat, onClick:function(){setRecFilter(cat);}, style:{background:t.bg,border:"none",borderRadius:20,padding:"5px 12px",cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:11,color:recFilter===cat?t.acc:t.text2,boxShadow:recFilter===cat?nSmI(t):nSm(t),display:"flex",alignItems:"center",gap:4}}, REC_CAT_ICONS[cat] || null, cat);
-            })}
-          </div>
+          <RecipeFilters theme={t} recipes={recipes} favorites={favorites} hasAlert={hasAlert} allergens={allAllergens} f={recF} setF={setRecF} count={filtRec.length}/>
           <div style={{display:"flex",gap:8,marginBottom:12,flexWrap:"wrap",alignItems:"center"}}>
-            <Btn theme={t} small onClick={function(){setNewRec({id:gid(),name:"",time:30,servings:4,category:"Viande",emoji:"🍴",allergens:[],ingredients:[{name:"",qty:1,unit:"pièce"}],steps:[""],createdBy:msgAuthor||"",creatorNote:"",comments:[],ratings:{}});}}>+ Nouvelle</Btn>
+            <Btn theme={t} small onClick={function(){setNewRec({id:gid(),name:"",time:30,servings:4,category:"Viande",emoji:"🍴",allergens:[],ingredients:[{name:"",qty:1,unit:"pièce"}],steps:[""],createdBy:msgAuthor||"",creatorNote:"",comments:[],ratings:{},tags:[]});}}>+ Nouvelle</Btn>
             {selMode!=="recipes" ? (
               <Btn theme={t} small onClick={function(){setSelMode("recipes");setSelIds({});}}>☑ Sélectionner</Btn>
             ) : (
@@ -2189,7 +2260,7 @@ function App() {
                     <div style={{fontSize:26,marginBottom:8,textAlign:"center",width:50,height:50,borderRadius:"50%",background:t.bg,boxShadow:nSmI(t),display:"flex",alignItems:"center",justifyContent:"center",margin:"0 auto 8px"}}>{r.emoji}</div>
                     <div style={{fontFamily:"Georgia,serif",fontSize:12.5,fontWeight:700,fontStyle:"italic",marginBottom:8,lineHeight:1.35,color:t.text,textAlign:"center"}}>{r.name}</div>
                     <div style={{display:"flex",gap:4,flexWrap:"wrap",justifyContent:"center",borderTop:"1px dashed "+t.s1,paddingTop:7}}>
-                      <span style={{fontSize:10,color:t.text3,fontWeight:700}}>{"⏱"} {r.time}min</span>
+                      <span style={{fontSize:10,color:t.text3,fontWeight:700}}>{"⏱"} {recMin(r)}min</span>
                       <span style={{fontSize:10,color:t.text3}}>{"·"}</span>
                       <span style={{fontSize:10,fontWeight:800,padding:"1px 6px",borderRadius:8,background:(CAT_COLORS[r.category]||t.acc)+"22",color:CAT_COLORS[r.category]||t.acc}}>{r.category}</span>
                       {r.createdBy && <span style={{fontSize:10,color:t.text3,fontStyle:"italic"}}>{"· By "+r.createdBy}</span>}
@@ -2198,7 +2269,7 @@ function App() {
                 </div>
               );
             })}
-            {filtRec.length===0 && <div style={{gridColumn:"1/-1",textAlign:"center",padding:"30px 0",color:t.text3,fontWeight:700}}>Aucune recette trouvée</div>}
+            {filtRec.length===0 && <div style={{gridColumn:"1/-1",textAlign:"center",padding:"30px 0",color:t.text3,fontWeight:700}}>{"Aucune recette trouvée. Essayez avec moins de filtres."}</div>}
           </div>
         </div>
       )}
@@ -2902,7 +2973,7 @@ function App() {
                 <span style={{fontSize:22}}>👁</span>
                 <div><div>Voir la recette</div><div style={{fontSize:13,color:t.text3,fontWeight:600,marginTop:2}}>Ingrédients, étapes</div></div>
               </button>
-              <button onClick={function(){setPicker({day:cellMenu.day,meal:cellMenu.meal});setPickerFilter("Tous");setCellMenu(null);}} style={{background:t.bg,border:"none",borderRadius:14,padding:"12px 14px",cursor:"pointer",display:"flex",alignItems:"center",gap:12,boxShadow:"0 1px 6px "+t.s1,width:"100%",fontFamily:"Nunito,sans-serif"}}>
+              <button onClick={function(){setPicker({day:cellMenu.day,meal:cellMenu.meal});setPickF(EMPTY_FILTER);setCellMenu(null);}} style={{background:t.bg,border:"none",borderRadius:14,padding:"12px 14px",cursor:"pointer",display:"flex",alignItems:"center",gap:12,boxShadow:"0 1px 6px "+t.s1,width:"100%",fontFamily:"Nunito,sans-serif"}}>
                 <span style={{fontSize:22}}>🔄</span>
                 <div><div>Changer de recette</div><div style={{fontSize:13,color:t.text3,fontWeight:600,marginTop:2}}>Choisir une autre recette</div></div>
               </button>
@@ -2919,18 +2990,15 @@ function App() {
       <Modal theme={t} open={!!picker} onClose={function(){setPicker(null);}} title="Choisir une recette">
         {picker && (
           <div>
-            <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12}}>
-              {["Tous"].concat(CAT_RECIPES).map(function(cat){
-                return <button key={cat} onClick={function(){setPickerFilter(cat);}} style={{background:t.bg,border:"none",borderRadius:20,padding:"5px 11px",cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:11,color:pickerFilter===cat?t.acc:t.text2,boxShadow:pickerFilter===cat?nSmI(t):nSm(t)}}>{cat}</button>;
-              })}
-            </div>
-            {recipes.filter(function(r){ return pickerFilter==="Tous"||r.category===pickerFilter; }).map(function(r){
+            <RecipeFilters theme={t} recipes={recipes} favorites={favorites} hasAlert={hasAlert} allergens={allAllergens} f={pickF} setF={setPickF} count={pickRec.length}/>
+            {pickRec.length===0 && <div style={{textAlign:"center",padding:"24px 0",color:t.text3,fontWeight:700}}>{"Aucune recette trouvée. Essayez avec moins de filtres."}</div>}
+            {pickRec.map(function(r){
               return (
                 <div key={r.id} onClick={function(){setPlanner(function(p){ var u=Object.assign({},p); u[picker.day]=Object.assign({},p[picker.day]); u[picker.day][picker.meal]=r.id; return u; }); setPicker(null);}} style={{display:"flex",alignItems:"center",gap:10,padding:"10px 12px",background:t.bg,borderRadius:14,marginBottom:8,boxShadow:nSm(t),cursor:"pointer"}}>
                   <span style={{fontSize:22}}>{r.emoji}</span>
                   <div style={{flex:1}}>
                     <div style={{fontWeight:700,fontSize:15,color:t.text}}>{r.name}</div>
-                    <div style={{fontSize:13,color:t.text3}}>{"⏱ "+r.time+"min · "+r.category+(r.createdBy?" · By "+r.createdBy:"")}</div>
+                    <div style={{fontSize:13,color:t.text3}}>{"⏱ "+recMin(r)+"min · "+r.category+(r.createdBy?" · By "+r.createdBy:"")}</div>
                   </div>
                 </div>
               );
@@ -2962,17 +3030,23 @@ function App() {
           <div>
             <div style={{display:"flex",gap:8,marginBottom:10}}>
               <input style={Object.assign({},inpStyle(t),{width:60})} value={newRec.emoji} onChange={function(e){setNewRec(function(p){return Object.assign({},p,{emoji:e.target.value});});}} maxLength={2}/>
-                <div style={{fontSize:11,color:t.text3,fontWeight:700,marginTop:10,marginBottom:4}}>{"Recette par (signature — optionnel)"}</div>
-                <input value={newRec.createdBy||""} onChange={function(e){setNewRec(function(p){return Object.assign({},p,{createdBy:e.target.value});});}} placeholder={"By " + (msgAuthor||"Votre nom")} style={{width:"100%",padding:"9px 12px",borderRadius:10,border:"1px solid "+t.s1,background:t.bg,color:t.text,fontFamily:"Nunito,sans-serif",fontSize:13,boxSizing:"border-box"}}/>
               <input style={Object.assign({},inpStyle(t),{flex:1})} placeholder="Nom de la recette" value={newRec.name} onChange={function(e){setNewRec(function(p){return Object.assign({},p,{name:e.target.value});});}}/>
             </div>
+            <div style={{marginBottom:10}}>
+              <div style={{fontSize:11,color:t.text3,fontWeight:700,marginBottom:4}}>{"Recette par (signature — optionnel)"}</div>
+              <input value={newRec.createdBy||""} onChange={function(e){setNewRec(function(p){return Object.assign({},p,{createdBy:e.target.value});});}} placeholder={"By " + (msgAuthor||"Votre nom")} style={{width:"100%",padding:"9px 12px",borderRadius:10,border:"1px solid "+t.s1,background:t.bg,color:t.text,fontFamily:"Nunito,sans-serif",fontSize:13,boxSizing:"border-box"}}/>
+            </div>
             <div style={{display:"flex",gap:8,marginBottom:10}}>
-              <input style={Object.assign({},inpStyle(t),{flex:1})} type="number" placeholder="Temps (min)" value={newRec.time} onChange={function(e){setNewRec(function(p){return Object.assign({},p,{time:+e.target.value});});}}/>
+              <input style={Object.assign({},inpStyle(t),{flex:1})} type="number" placeholder="Temps (min)" value={recMin(newRec)||""} onChange={function(e){setNewRec(function(p){return Object.assign({},p,{time:+e.target.value});});}}/>
               <input style={Object.assign({},inpStyle(t),{flex:1})} type="number" placeholder="Personnes" value={newRec.servings} onChange={function(e){setNewRec(function(p){return Object.assign({},p,{servings:+e.target.value});});}}/>
             </div>
             <select style={Object.assign({},inpStyle(t),{marginBottom:10})} value={newRec.category} onChange={function(e){setNewRec(function(p){return Object.assign({},p,{category:e.target.value});})}}>
+              {recCat(newRec)==="Autres" && <option value={newRec.category}>{newRec.category || "Catégorie…"}</option>}
               {CAT_RECIPES.map(function(c){return <option key={c} value={c}>{c}</option>;})}
             </select>
+            <div style={{fontSize:11,fontWeight:800,color:t.text2,marginBottom:6,letterSpacing:1}}>ORIGINE</div>
+            <input aria-label="Origine" style={Object.assign({},inpStyle(t),{marginBottom:12})} placeholder="Site, livre, famille… (facultatif)" value={(newRec.source&&newRec.source.name)||""} onChange={function(e){var v=e.target.value;setNewRec(function(p){return Object.assign({},p,{source:Object.assign({},p.source||{},{name:v})});});}}/>
+            <TagEditor theme={t} tags={newRec.tags||[]} onChange={function(l){setNewRec(function(p){return Object.assign({},p,{tags:l});});}}/>
             <div style={{fontSize:11,fontWeight:800,color:t.text2,marginBottom:6,letterSpacing:1}}>ALLERGÈNES</div>
             <div style={{display:"flex",gap:5,flexWrap:"wrap",marginBottom:12}}>
               {ALLERGENS.map(function(a){
@@ -4143,7 +4217,7 @@ function RecDetail(props) {
       {!media.photo && embeds.main && <div style={{marginBottom:14}}><FbPhoto id={embeds.main} label={rec.name} color={t.acc}/></div>}
       {!media.photo && !embeds.main && <div style={{fontSize:42,textAlign:"center",marginBottom:12}}>{rec.emoji}</div>}
       <div style={{display:"flex",gap:7,flexWrap:"wrap",marginBottom:10,justifyContent:"center"}}>
-        <Chip theme={t}>⏱ {rec.time}min</Chip>
+        <Chip theme={t}>⏱ {recMin(rec)}min</Chip>
         <Chip theme={t} accent>{rec.category}</Chip>
         {rec.allergens && rec.allergens.map(function(a){ return <Chip key={a} theme={t}><span style={{color:WARN}}>⚠</span> {a}</Chip>; })}
       </div>
@@ -4197,6 +4271,10 @@ function RecDetail(props) {
           </div>
         );
       })}
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",margin:"10px 0"}}>
+        <span style={{fontSize:11,fontWeight:700,color:t.text2,background:t.s1+"66",borderRadius:10,padding:"3px 9px"}}>{"📍 " + recOrigin(rec)}</span>
+        {(rec.tags||[]).map(function(x){ return <span key={x} style={{fontSize:11,fontWeight:700,color:t.acc,background:t.acc+"18",borderRadius:10,padding:"3px 9px"}}>{x}</span>; })}
+      </div>
       {rec.source && rec.source.url && (
         <a href={rec.source.url} target="_blank" rel="noopener noreferrer" style={{display:"block",textAlign:"center",background:t.bg,borderRadius:12,padding:"11px 14px",boxShadow:nSm(t),fontSize:13,fontWeight:800,color:t.acc,textDecoration:"none"}}>{"📖 Recette et photos : " + rec.source.name + " ↗"}</a>
       )}
@@ -4297,6 +4375,151 @@ function RecDetail(props) {
 }
 
 
+/* ── Recherche, filtres et tri des recettes (onglet Recettes et planning) ── */
+function pillStyle(t, on) {
+  return {background:on?t.acc:t.bg,color:on?"#fff":t.text2,border:"none",borderRadius:20,padding:"7px 12px",cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:12,boxShadow:on?"none":nSm(t),display:"inline-flex",alignItems:"center",gap:5};
+}
+function countBy(recipes, get) {
+  var n = {};
+  recipes.forEach(function(r) { [].concat(get(r)).forEach(function(k) { n[k] = (n[k] || 0) + 1; }); });
+  return n;
+}
+function RecipeFilters(props) {
+  var t = props.theme, f = props.f;
+  var _open = useState(false); var open = _open[0]; var setOpen = _open[1];
+  function set(o) { props.setF(function(p) { return Object.assign({}, p, o); }); }
+  function toggle(key, v) {
+    props.setF(function(p) {
+      var o = {};
+      o[key] = p[key].indexOf(v) >= 0 ? p[key].filter(function(x) { return x !== v; }) : p[key].concat([v]);
+      return Object.assign({}, p, o);
+    });
+  }
+  var active = [];
+  f.tags.forEach(function(x) { active.push([x, function() { toggle("tags", x); }]); });
+  f.by.forEach(function(x) { active.push(["✍️ " + x, function() { toggle("by", x); }]); });
+  f.from.forEach(function(x) { active.push(["📍 " + x, function() { toggle("from", x); }]); });
+  if (f.max) active.push([f.max === 30 ? "30 min maximum" : "1 h maximum", function() { set({max:0}); }]);
+  if (f.safe) active.push(["Sans mes allergènes", function() { set({safe:false}); }]);
+  var hasOther = props.recipes.some(function(r) { return recCat(r) === "Autres"; });
+  var cats = ["Tous"].concat(CAT_RECIPES, hasOther ? ["Autres"] : []);
+  var title = {fontSize:11,fontWeight:800,color:t.text2,letterSpacing:1,margin:"16px 0 8px",textTransform:"uppercase"};
+  var row = {display:"flex",gap:8,flexWrap:"wrap"};
+  function family(name, key, counts, order) {
+    var list = order.filter(function(x) { return counts[x] || f[key].indexOf(x) >= 0; });
+    if (!list.length) return null;
+    return (
+      <div key={name}>
+        <div style={title}>{name}</div>
+        <div style={row}>
+          {list.map(function(x) {
+            var on = f[key].indexOf(x) >= 0;
+            return <button key={x} aria-pressed={on} onClick={function() { toggle(key, x); }} style={pillStyle(t, on)}>{x}<span style={{opacity:.65,fontSize:11}}>{counts[x] || 0}</span></button>;
+          })}
+        </div>
+      </div>
+    );
+  }
+  var tagN = open ? countBy(props.recipes, function(r) { return r.tags || []; }) : {};
+  var byN = open ? countBy(props.recipes, recAuthor) : {};
+  var fromN = open ? countBy(props.recipes, recOrigin) : {};
+  function byCount(n) { return Object.keys(n).sort(function(a, b) { return n[b] - n[a] || a.localeCompare(b, "fr"); }); }
+  var own = Object.keys(tagN).filter(function(x) { return ALL_TAGS.indexOf(x) < 0; }).sort();
+  var favN = props.recipes.filter(function(r) { return props.favorites[r.id]; }).length;
+  return (
+    <div style={{marginBottom:12}}>
+      <div style={{display:"flex",gap:8,marginBottom:10}}>
+        <div style={{position:"relative",flex:1}}>
+          <input style={Object.assign({},inpStyle(t),{paddingRight:36})} placeholder="🔍 Plat, ingrédient, auteur…" aria-label="Rechercher une recette" value={f.q} onChange={function(e){set({q:e.target.value});}}/>
+          {f.q && <button aria-label="Effacer la recherche" onClick={function(){set({q:""});}} style={{position:"absolute",right:4,top:6,background:"none",border:"none",cursor:"pointer",color:t.text3,fontSize:20,padding:"4px 8px"}}>×</button>}
+        </div>
+        <button onClick={function(){setOpen(true);}} style={Object.assign({},pillStyle(t,active.length>0),{borderRadius:11,padding:"0 14px",flexShrink:0,fontSize:13})}>{"Filtrer" + (active.length ? " (" + active.length + ")" : "")}</button>
+      </div>
+      <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+        <button onClick={function(){set({fav:!f.fav});}} style={pillStyle(t,f.fav)}>{"♥ Favoris" + (favN ? " " + favN : "")}</button>
+        {cats.map(function(cat){
+          return <button key={cat} aria-pressed={f.cat===cat} onClick={function(){set({cat:cat});}} style={Object.assign({},pillStyle(t,false),{fontSize:11,color:f.cat===cat?t.acc:t.text2,boxShadow:f.cat===cat?nSmI(t):nSm(t)})}>{REC_CAT_ICONS[cat]||null}{cat}</button>;
+        })}
+      </div>
+      {active.length > 0 && (
+        <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:10,alignItems:"center"}}>
+          {active.map(function(a){ return <button key={a[0]} aria-label={"Retirer le filtre "+a[0]} onClick={a[1]} style={{background:t.acc+"18",color:t.acc,border:"none",borderRadius:14,padding:"5px 10px",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:11,cursor:"pointer"}}>{a[0] + " ×"}</button>; })}
+        </div>
+      )}
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:10,gap:8}}>
+        <span style={{fontSize:12,fontWeight:700,color:t.text3}}>{props.count + (props.count > 1 ? " recettes" : " recette")}</span>
+        <select aria-label="Trier" value={f.sort} onChange={function(e){set({sort:e.target.value});}} style={{background:t.bg,color:t.text2,border:"none",borderRadius:10,boxShadow:nSm(t),padding:"7px 10px",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:12}}>
+          {SORTS.map(function(s){ return <option key={s[0]} value={s[0]}>{"Tri : " + s[1]}</option>; })}
+        </select>
+      </div>
+      {open && (
+        <div onClick={function(e){e.stopPropagation();setOpen(false);}} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.45)",zIndex:260,display:"flex",alignItems:"flex-end",justifyContent:"center"}}>
+          <div role="dialog" aria-label="Filtrer les recettes" onClick={function(e){e.stopPropagation();}} style={{background:t.bg,borderRadius:"22px 22px 0 0",width:"100%",maxWidth:560,maxHeight:"88vh",display:"flex",flexDirection:"column",boxShadow:"0 -8px 30px "+t.s1}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"18px 18px 4px"}}>
+              <div style={{fontFamily:"Georgia,serif",fontWeight:700,fontSize:17,color:t.text}}>Filtrer les recettes</div>
+              <button aria-label="Fermer" onClick={function(){setOpen(false);}} style={{background:t.bg,border:"none",borderRadius:10,width:34,height:34,cursor:"pointer",boxShadow:nSm(t),fontWeight:900,color:t.text3,fontSize:18}}>×</button>
+            </div>
+            <div style={{overflowY:"auto",padding:"0 18px 18px",flex:1}}>
+              {TAG_FAMILIES.map(function(fam){ return family(fam.name, "tags", tagN, fam.tags); })}
+              {own.length > 0 && family("Nos étiquettes", "tags", tagN, own)}
+              {family("Recette par", "by", byN, byCount(byN))}
+              {family("Origine", "from", fromN, byCount(fromN))}
+              <div style={title}>Durée</div>
+              <div style={row}>
+                {[[30,"30 min maximum"],[60,"1 h maximum"]].map(function(d){ return <button key={d[0]} aria-pressed={f.max===d[0]} onClick={function(){set({max:f.max===d[0]?0:d[0]});}} style={pillStyle(t,f.max===d[0])}>{d[1]}</button>; })}
+              </div>
+              <div style={title}>Allergènes</div>
+              {props.allergens.length > 0 ? (
+                <div>
+                  <button aria-pressed={f.safe} onClick={function(){set({safe:!f.safe});}} style={pillStyle(t,f.safe)}>{"Sans mes allergènes"}</button>
+                  <div style={{fontSize:11,color:t.text3,marginTop:8,lineHeight:1.45}}>{"Masque les fiches qui indiquent : " + props.allergens.join(", ") + ". Une fiche peut être incomplète : vérifiez toujours les ingrédients."}</div>
+                </div>
+              ) : <div style={{fontSize:12,color:t.text3,lineHeight:1.45}}>{"Indiquez d'abord les allergènes de chacun dans les profils."}</div>}
+            </div>
+            <div style={{display:"flex",gap:10,padding:"12px 18px 30px",borderTop:"1px solid "+t.s1}}>
+              <button onClick={function(){set({tags:[],by:[],from:[],max:0,safe:false});}} style={Object.assign({},pillStyle(t,false),{padding:"12px 16px",borderRadius:14,fontSize:13})}>Effacer</button>
+              <button onClick={function(){setOpen(false);}} style={{flex:1,padding:"13px 0",borderRadius:14,border:"none",cursor:"pointer",background:t.acc,color:"#fff",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14}}>{props.count ? "Voir " + props.count + (props.count > 1 ? " recettes" : " recette") : "Aucune recette"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+function TagEditor(props) {
+  var t = props.theme, tags = props.tags;
+  var _v = useState(""); var v = _v[0]; var setV = _v[1];
+  function toggle(x) { props.onChange(tags.indexOf(x) >= 0 ? tags.filter(function(y) { return y !== x; }) : tags.concat([x])); }
+  function add() {
+    var x = v.trim();
+    if (!x) return;
+    var known = ALL_TAGS.concat(tags).find(function(y) { return norm(y) === norm(x); }) || x;
+    if (tags.indexOf(known) < 0) props.onChange(tags.concat([known]));
+    setV("");
+  }
+  var own = tags.filter(function(x) { return ALL_TAGS.indexOf(x) < 0; });
+  var fams = TAG_FAMILIES.concat(own.length ? [{name:"Nos étiquettes", tags:own}] : []);
+  return (
+    <div style={{marginBottom:12}}>
+      <div style={{fontSize:11,fontWeight:800,color:t.text2,letterSpacing:1}}>ÉTIQUETTES</div>
+      {fams.map(function(fam) {
+        return (
+          <div key={fam.name}>
+            <div style={{fontSize:11,color:t.text3,fontWeight:700,margin:"8px 0 5px"}}>{fam.name}</div>
+            <div style={{display:"flex",gap:5,flexWrap:"wrap"}}>
+              {fam.tags.map(function(x) { var on = tags.indexOf(x) >= 0; return <button key={x} aria-pressed={on} onClick={function(){toggle(x);}} style={Object.assign({},pillStyle(t,on),{padding:"4px 10px",fontSize:11})}>{x}</button>; })}
+            </div>
+          </div>
+        );
+      })}
+      <div style={{display:"flex",gap:6,marginTop:10}}>
+        <input aria-label="Nouvelle étiquette" style={Object.assign({},inpStyle(t),{flex:1})} placeholder="Votre étiquette (ex. Recette de mamie)" value={v} onChange={function(e){setV(e.target.value);}} onKeyDown={function(e){if(e.key==="Enter"){e.preventDefault();add();}}}/>
+        <Btn theme={t} small onClick={add}>Ajouter</Btn>
+      </div>
+    </div>
+  );
+}
+
 function AiRecipeModal(props) {
   var t = props.theme;
   var SUGGESTIONS = [
@@ -4339,7 +4562,7 @@ function AiRecipeModal(props) {
         var rec = JSON.parse(clean);
         rec.id = "r_ai_" + gid();
         if (!rec.name || !rec.ingredients || !rec.steps) throw new Error("Format incomplet");
-        props.setAiPreview(rec);
+        props.setAiPreview(cleanAiRecipe(rec));
       } catch(e) {
         props.setAiError("Format invalide. Reessayez.");
       }
@@ -4494,6 +4717,7 @@ function ChatRecipeModal(props) {
           try {
             var rec = JSON.parse(text.slice(jsonStart, jsonEnd + 1));
             rec.id = "r_chat_" + gid();
+            rec = cleanAiRecipe(rec);
             props.setChatPreview(rec);
             props.setChatMsgs(function(p){ return p.concat([{role:"assistant",text:"✅ Voici votre recette ! Vérifiez et ajoutez-la à votre bibliothèque."}]); });
           } catch(e) {
@@ -4806,7 +5030,7 @@ function ImportModal(props) {
             return React.createElement("div", {key:i, style:{display:"flex",alignItems:"center",gap:8,padding:"6px 10px",borderRadius:8,marginBottom:4,background:t.bg,boxShadow:nSm(t)}},
               React.createElement("span", null, r.emoji),
               React.createElement("span", {style:{fontSize:13,fontWeight:600,color:t.text}}, r.name),
-              React.createElement("span", {style:{fontSize:11,color:t.text3,marginLeft:"auto"}}, r.time+"min")
+              React.createElement("span", {style:{fontSize:11,color:t.text3,marginLeft:"auto"}}, recMin(r)+"min")
             );
           })
         ),
