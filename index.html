@@ -1224,6 +1224,8 @@ function App() {
   var _selIds = useState({}); var selIds = _selIds[0]; var setSelIds = _selIds[1];
   var _confirmDel = useState(null); var confirmDel = _confirmDel[0]; var setConfirmDel = _confirmDel[1];
   var _editQty = useState(null); var editQty = _editQty[0]; var setEditQty = _editQty[1];
+  /* Information IA : affichée une seule fois par appareil */
+  var _aiNotice = useState(function() { try { return window.localStorage.getItem("matable_ai_info") !== "1"; } catch(e) { return false; } }); var aiNotice = _aiNotice[0]; var setAiNotice = _aiNotice[1];
   var _aiOpen = useState(false); var aiOpen = _aiOpen[0]; var setAiOpen = _aiOpen[1];
   var _chatOpen = useState(false); var chatOpen = _chatOpen[0]; var setChatOpen = _chatOpen[1];
   var _chatMsgs = useState([]); var chatMsgs = _chatMsgs[0]; var setChatMsgs = _chatMsgs[1];
@@ -1507,6 +1509,10 @@ function App() {
     setGroupMeta(newMeta || null);
     setMessages([]);
     openSpace(newMode, newKey || null, opts);
+  }
+  function closeAiNotice() {
+    try { window.localStorage.setItem("matable_ai_info", "1"); } catch(e) {}
+    setAiNotice(false);
   }
   function retryLoad() { openSpace(mode, groupKey); }
   function recoverFrom(data, msg) {
@@ -1985,6 +1991,18 @@ function App() {
                 <button onClick={function(){switchMode("personal",null,null);}} style={{width:"100%",border:"none",borderRadius:14,padding:"13px 16px",marginBottom:10,cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,background:t.bg,color:t.text,boxShadow:nSm(t)}}>{"Ouvrir mon espace personnel"}</button>
               </div>
             )}
+          </div>
+        </div>
+      )}
+      {/* ══ INFORMATION IA (premier lancement) ══ */}
+      {loadState === "ready" && aiNotice && (
+        <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,.5)",zIndex:280,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
+          <div style={{background:t.bg,borderRadius:22,padding:"24px 22px",width:"100%",maxWidth:360,boxShadow:"0 10px 40px rgba(0,0,0,.3)"}}>
+            <div style={{fontSize:32,textAlign:"center",marginBottom:8}}>{"✨"}</div>
+            <div style={{fontFamily:"Georgia,serif",fontSize:18,fontWeight:700,marginBottom:10,color:t.text,textAlign:"center"}}>{"L'IA de Ma Table"}</div>
+            <p style={{fontSize:14,color:t.text2,lineHeight:1.5,marginBottom:10}}>{"L'app peut créer des recettes grâce à l'intelligence artificielle. C'est un service payant : chaque demande a un petit coût pour l'administrateur."}</p>
+            <p style={{fontSize:14,color:t.text2,lineHeight:1.5,marginBottom:18}}>{"Servez-vous-en librement, mais sans excès. L'IA peut se tromper : vérifiez toujours les ingrédients et les allergènes."}</p>
+            <button onClick={closeAiNotice} style={{width:"100%",padding:"13px 0",borderRadius:14,border:"none",cursor:"pointer",background:t.acc,fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,color:"#fff"}}>{"J'ai compris"}</button>
           </div>
         </div>
       )}
