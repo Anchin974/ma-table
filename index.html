@@ -268,73 +268,250 @@ function lsSet(key, data) {
   try { window.localStorage.setItem(key, JSON.stringify(data)); } catch(e) {}
 }
 
-/* ── Upstash REST ───────────────────────────────────────────────── */
+/* ── Upstash REST ─────────────────────────────────────────────────
+   Règle : une panne (réseau, serveur, base) REJETTE la promesse.
+   "null" signifie uniquement : la clé n'existe pas sur le serveur. */
+function withTimeout(p, ms) {
+  return new Promise(function(resolve, reject) {
+    var tm = setTimeout(function() { reject(new Error("timeout")); }, ms);
+    p.then(function(v) { clearTimeout(tm); resolve(v); }, function(e) { clearTimeout(tm); reject(e); });
+  });
+}
+function kvParse(r) {
+  return r.text().then(function(txt) {
+    var d = null;
+    try { d = JSON.parse(txt); } catch(e) { throw new Error("Reponse illisible (" + r.status + ")"); }
+    if (!r.ok || !d || d.error) throw new Error((d && d.error) || ("Erreur " + r.status));
+    return d;
+  });
+}
 function kvGet(key) {
-  return fetch("/api/kv-get?key=" + encodeURIComponent(key) + "&_=" + Date.now())
-    .then(function(r) {
-      if (!r.ok) return {value: null};
-      return r.text().then(function(t) {
-        try { return JSON.parse(t); } catch(e) { return {value: null}; }
-      });
-    })
-    .then(function(d) { return d && d.value !== undefined ? d.value : null; })
-    .catch(function() { return null; });
+  return withTimeout(fetch("/api/kv-get?key=" + encodeURIComponent(key) + "&_=" + Date.now()).then(kvParse), 12000)
+    .then(function(d) { return d.value === undefined ? null : d.value; });
 }
 function kvSet(key, data) {
-  return fetch("/api/kv-set", {
+  return withTimeout(fetch("/api/kv-set", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({key: key, value: data})
-  })
-  .then(function(r) { return r.ok ? r.json() : null; })
-  .catch(function() { return null; });
+  }).then(kvParse), 20000).then(function(d) {
+    if (d.ok !== true) throw new Error("Ecriture refusee");
+    return true;
+  });
+}
+function kvGetRetry(key, tries) {
+  return kvGet(key).catch(function(e) {
+    if (tries <= 1) throw e;
+    return new Promise(function(res) { setTimeout(res, 1200); }).then(function() { return kvGetRetry(key, tries - 1); });
+  });
 }
 
-/* ── Couche unifiée ─────────────────────────────────────────────── */
-function storageSave(key, data, shared) {
-  if (shared) return kvSet(key, data);
-  lsSet(key, data);
-  return Promise.resolve();
+/* ── Comparaison et fusion ──────────────────────────────────────────
+   merge3(base, remote, local) : base = dernier état commun connu.
+   Les ajouts des deux côtés sont gardés ; en cas de conflit sur le même
+   champ, la modification faite sur cet appareil l'emporte ; un élément
+   supprimé d'un côté mais modifié de l'autre est conservé. */
+function isObj(x) { return x !== null && typeof x === "object" && !Array.isArray(x); }
+function same(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) { if (!same(a[i], b[i])) return false; }
+    return true;
+  }
+  if (isObj(a) && isObj(b)) {
+    /* undefined = clé absente (JSON ne conserve pas undefined) */
+    var ka = Object.keys(a).filter(function(k) { return a[k] !== undefined; });
+    var kb = Object.keys(b).filter(function(k) { return b[k] !== undefined; });
+    if (ka.length !== kb.length) return false;
+    return ka.every(function(k) { return b[k] !== undefined && same(a[k], b[k]); });
+  }
+  return false;
 }
-function storageLoad(key, shared) {
-  if (shared) return kvGet(key);
-  return Promise.resolve(lsGet(key));
+function itemKey(x) {
+  if (!isObj(x)) return null;
+  if (x.id !== undefined && x.id !== null) return "i:" + x.id;
+  if (x.dateKey !== undefined) return "d:" + x.type + "|" + x.dateKey;
+  return null;
 }
-function saveData(d, mode, groupKey) {
-  return mode === "group" && groupKey
-    ? storageSave(SKEY_GROUP_PREFIX + groupKey, d, true)
-    : storageSave(SKEY_PERSONAL, d, false);
+function indexItems(arr) {
+  var map = {}, keys = [];
+  for (var i = 0; i < arr.length; i++) {
+    var k = itemKey(arr[i]);
+    if (k === null || Object.prototype.hasOwnProperty.call(map, k)) return null;
+    map[k] = arr[i]; keys.push(k);
+  }
+  return {map: map, keys: keys};
 }
-function loadData(mode, groupKey) {
-  return mode === "group" && groupKey
-    ? storageLoad(SKEY_GROUP_PREFIX + groupKey, true)
-    : storageLoad(SKEY_PERSONAL, false);
+function merge3(base, remote, local) {
+  if (same(local, base)) return remote;
+  if (same(remote, base) || same(remote, local)) return local;
+  if (Array.isArray(remote) && Array.isArray(local)) {
+    var B = indexItems(Array.isArray(base) ? base : []);
+    var R = indexItems(remote);
+    var L = indexItems(local);
+    if (!B || !R || !L) return local;
+    var out = [];
+    var allKeys = R.keys.concat(L.keys.filter(function(k) { return R.map[k] === undefined; }));
+    allKeys.forEach(function(k) {
+      var m = mergeEntry(B.map[k], R.map[k], L.map[k]);
+      if (m !== undefined) out.push(m);
+    });
+    return out;
+  }
+  if (isObj(remote) && isObj(local)) {
+    var bo = isObj(base) ? base : {};
+    var res = {};
+    var names = Object.keys(remote).concat(Object.keys(local).filter(function(k) { return remote[k] === undefined; }));
+    names.forEach(function(k) {
+      var v = mergeEntry(bo[k], remote[k], local[k]);
+      if (v !== undefined) res[k] = v;
+    });
+    return res;
+  }
+  return local;
 }
+function mergeEntry(b, r, l) {
+  if (r === undefined && l === undefined) return undefined;
+  if (r === undefined) return b === undefined || !same(l, b) ? l : undefined;
+  if (l === undefined) return b === undefined || !same(r, b) ? r : undefined;
+  return merge3(b, r, l);
+}
+/* Fusion d'un espace complet : la liste ouverte reste propre à l'appareil */
+function mergeSpace(base, remote, local) {
+  var m = Object.assign({}, merge3(base, remote, local));
+  var hasList = (m.lists || []).some(function(l) { return l.id === local.activeList; });
+  m.activeList = hasList ? local.activeList : (m.lists && m.lists[0] ? m.lists[0].id : remote.activeList);
+  return m;
+}
+
+/* ── Espace personnel (localStorage) ────────────────────────────── */
+function cacheKey(code) { return "matable_cache_" + code; }
+function loadPersonal() {
+  var raw = null;
+  try { raw = window.localStorage.getItem(SKEY_PERSONAL); } catch(e) { return null; }
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch(e) {
+    /* Contenu illisible : mis de côté, jamais écrasé sans copie */
+    try { window.localStorage.setItem(SKEY_PERSONAL + "_illisible", raw); } catch(e2) {}
+    return null;
+  }
+}
+function savePersonal(d) {
+  var txt = JSON.stringify(d);
+  try { window.localStorage.setItem(SKEY_PERSONAL, txt); return true; } catch(e) {}
+  /* Mémoire pleine : libérer les copies de groupe déjà envoyées puis réessayer */
+  try {
+    var ls = window.localStorage, names = [];
+    for (var i = 0; i < ls.length; i++) names.push(ls.key(i));
+    names.forEach(function(n) {
+      if (n && n.indexOf("matable_cache_") === 0) { var c = lsGet(n); if (!c || !c.dirty) ls.removeItem(n); }
+    });
+    ls.setItem(SKEY_PERSONAL, txt);
+    return true;
+  } catch(e) { return false; }
+}
+
+/* ── Copie du groupe sur l'appareil (secours + modifs non envoyées) ── */
+function writeCache(code, data, base, dirty) {
+  function pack(noMedia) {
+    var strip = function(d) { return d && noMedia ? Object.assign({}, d, {recipeMedia: undefined}) : d; };
+    return JSON.stringify({ts: Date.now(), dirty: !!dirty, noMedia: noMedia, data: strip(data), base: dirty ? strip(base) : null});
+  }
+  var heavy = JSON.stringify(data.recipeMedia || {}).length > 500000;
+  try { window.localStorage.setItem(cacheKey(code), pack(heavy)); return true; } catch(e) {}
+  try { window.localStorage.setItem(cacheKey(code), pack(true)); return true; } catch(e) { return false; }
+}
+function readCache(code) {
+  var c = lsGet(cacheKey(code));
+  return c && c.data && c.data.recipes ? c : null;
+}
+
+/* ── Messages du groupe ─────────────────────────────────────────── */
 function loadMessages(groupKey) {
-  return storageLoad(SKEY_MSGS_PREFIX + groupKey, true)
-    .then(function(d) { return d && d.messages ? d.messages : []; })
-    .catch(function() { return []; });
+  return kvGet(SKEY_MSGS_PREFIX + groupKey)
+    .then(function(d) { return d && d.messages ? d.messages : []; });
 }
 function saveMessages(groupKey, messages) {
-  return storageSave(SKEY_MSGS_PREFIX + groupKey, {messages: messages}, true);
+  return kvSet(SKEY_MSGS_PREFIX + groupKey, {messages: messages});
 }
 
 /* ── Meta groupe : Upstash + copie locale (reconnexion auto) ─────── */
 function saveGroupMeta(code, meta) {
   /* Sauvegarder sur Upstash (partagé) ET en local (reconnexion auto) */
   lsSet("matable_meta_local_" + code, meta);
-  return storageSave("matable_meta_" + code, meta, true);
+  return kvSet("matable_meta_" + code, meta);
 }
 function loadGroupMeta(code) {
-  /* Essayer Upstash d'abord, fallback sur copie locale si échec */
-  return storageLoad("matable_meta_" + code, true).then(function(meta) {
+  var localMeta = lsGet("matable_meta_local_" + code);
+  return kvGet("matable_meta_" + code).then(function(meta) {
     if (meta) {
       lsSet("matable_meta_local_" + code, meta); /* rafraîchir le cache local */
       return meta;
     }
-    return lsGet("matable_meta_local_" + code); /* fallback local */
-  }).catch(function() {
-    return lsGet("matable_meta_local_" + code);
+    /* Fiche absente du serveur : la republier depuis cet appareil */
+    if (localMeta) saveGroupMeta(code, localMeta).catch(function() {});
+    return localMeta;
+  }).catch(function() { return localMeta; });
+}
+
+/* ── Système de sauvegarde 15 jours ────────────────────────────── */
+/* Une sauvegarde par jour d'utilisation : l'état du serveur AVANT la première
+   modification du jour. On garde les 15 dernières, sans date d'expiration. */
+var BACKUP_MAX = 15;
+function todayStr() {
+  var d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0");
+}
+function getBackupKey(gKey, id) { return "matable_bkp_" + gKey + "_" + id; }
+function listBackups(gKey) {
+  return kvGet("matable_bkpidx_" + gKey).then(function(d) {
+    var list = d && d.entries ? d.entries.slice() : [];
+    list.sort(function(a, b) { return b.ts - a.ts; });
+    return list;
+  });
+}
+function addBackup(gKey, id, data, label) {
+  return listBackups(gKey).then(function(list) {
+    if (list.some(function(e) { return e.id === id; })) return;
+    var ts = Date.now();
+    return kvSet(getBackupKey(gKey, id), {data: data, ts: ts}).then(function() {
+      var all = [{id: id, ts: ts, label: label || "", recipesCount: (data.recipes || []).length}].concat(list);
+      return kvSet("matable_bkpidx_" + gKey, {entries: all.slice(0, BACKUP_MAX)}).then(function() {
+        all.slice(BACKUP_MAX).forEach(function(e) { kvSet(getBackupKey(gKey, e.id), null).catch(function() {}); });
+      });
+    });
+  });
+}
+function dailyBackup(gKey, remote) {
+  var day = todayStr(), flag = "matable_bkpday_" + gKey;
+  if (lsGet(flag) === day) return Promise.resolve();
+  return addBackup(gKey, day, remote, "").then(function() { lsSet(flag, day); })
+    .catch(function() { /* ne bloque pas l'enregistrement ; nouvel essai au suivant */ });
+}
+function restoreBackup(gKey, id) {
+  return kvGet(getBackupKey(gKey, id)).then(function(b) {
+    if (!b || !b.data || !b.data.recipes) return null;
+    return kvGet(SKEY_GROUP_PREFIX + gKey).then(function(cur) {
+      if (!cur) return;
+      return addBackup(gKey, "avant-" + Date.now(), cur, "Avant restauration");
+    }).then(function() {
+      return kvSet(SKEY_GROUP_PREFIX + gKey, b.data);
+    }).then(function() { return b.data; });
+  });
+}
+
+/* ── Enregistrement d'un groupe : relire, fusionner, puis écrire ──── */
+function syncGroup(gKey, base, local) {
+  return kvGet(SKEY_GROUP_PREFIX + gKey).then(function(remote) {
+    if (!remote) {
+      return kvSet(SKEY_GROUP_PREFIX + gKey, local).then(function() { return local; });
+    }
+    var merged = base ? mergeSpace(base, remote, local) : mergeSpace({}, remote, local);
+    if (same(merged, remote) || same(Object.assign({}, merged, {activeList: remote.activeList}), remote)) return merged;
+    return dailyBackup(gKey, remote).then(function() {
+      return kvSet(SKEY_GROUP_PREFIX + gKey, merged);
+    }).then(function() { return merged; });
   });
 }
 
@@ -868,6 +1045,9 @@ function App() {
   var _lists = useState([{id:"l1",name:"Courses libres",items:[],checked:{},type:"free"}]); var lists = _lists[0]; var setLists = _lists[1];
   var _activeList = useState("l1"); var activeList = _activeList[0]; var setActiveList = _activeList[1];
   var _profiles = useState([{id:"p1",name:"Moi",allergens:[]},{id:"p2",name:"Pers. 2",allergens:[]},{id:"p3",name:"Pers. 3",allergens:[]},{id:"p4",name:"Pers. 4",allergens:[]}]); var profiles = _profiles[0]; var setProfiles = _profiles[1];
+  var sess = useRef(null);      /* espace ouvert : {mode,key,base,ready,busy,...} */
+  var latest = useRef(null);    /* état affiché le plus récent */
+  var defaultsRef = useRef(null);
   var _loaded = useState(false); var loaded = _loaded[0]; var setLoaded = _loaded[1];
   var _savedOk = useState(false); var savedOk = _savedOk[0]; var setSavedOk = _savedOk[1];
   var _userId = useState(getOrCreateUserId); var userId = _userId[0];
@@ -952,62 +1132,147 @@ function App() {
   var _aiLoading = useState(false); var aiLoading = _aiLoading[0]; var setAiLoading = _aiLoading[1];
   var _aiPreview = useState(null); var aiPreview = _aiPreview[0]; var setAiPreview = _aiPreview[1];
   var _aiError = useState(""); var aiError = _aiError[0]; var setAiError = _aiError[1];
+  var _loadState = useState("loading"); var loadState = _loadState[0]; var setLoadState = _loadState[1]; /* loading | ready | error | missing */
   var _recDetailOpen = useState(null); var recDetailOpen = _recDetailOpen[0]; var setRecDetailOpen = _recDetailOpen[1];
   var _recCommentInput = useState(""); var recCommentInput = _recCommentInput[0]; var setRecCommentInput = _recCommentInput[1];
   var _recRatingFilter = useState(0); var recRatingFilter = _recRatingFilter[0]; var setRecRatingFilter = _recRatingFilter[1];
   var _quickAddOpen = useState(false); var quickAddOpen = _quickAddOpen[0]; var setQuickAddOpen = _quickAddOpen[1];
+  var _backupOpen = useState(false); var backupOpen = _backupOpen[0]; var setBackupOpen = _backupOpen[1];
+  var _backupList = useState([]); var backupList = _backupList[0]; var setBackupList = _backupList[1];
+  var _backupLoading = useState(false); var backupLoading = _backupLoading[0]; var setBackupLoading = _backupLoading[1];
+  var _restoring = useState(false); var restoring = _restoring[0]; var setRestoring = _restoring[1];
   var _quickAddForm = useState(null); var quickAddForm = _quickAddForm[0]; var setQuickAddForm = _quickAddForm[1];
 
   var t = THEMES[themeId] || THEMES.bois;
 
-  useEffect(function() {
-    var done = false;
-    function finish(d) {
-      if (done) return;
-      done = true;
-      if (d) {
-        if (d.planner) setPlanner(d.planner);
-        if (d.recipes) setRecipes(d.recipes);
-        if (d.catalogue) setCatalogue(d.catalogue);
-        if (d.lists) setLists(d.lists);
-        if (d.activeList) setActiveList(d.activeList);
-        if (d.profiles) setProfiles(d.profiles);
-        if (d.recipeMedia) setRecipeMedia(d.recipeMedia);
-        if (d.themeId) setThemeId(d.themeId);
-        if (d.expenses) setExpenses(d.expenses);
-        if (d.weekBudget) setWeekBudget(d.weekBudget);
-        if (d.monthBudget) setMonthBudget(d.monthBudget);
-      }
-      setLoaded(true);
+  latest.current = {planner:planner,recipes:recipes,catalogue:catalogue,lists:lists,activeList:activeList,profiles:profiles,themeId:themeId,recipeMedia:recipeMedia,favorites:favorites,listTemplates:listTemplates,catFavorites:catFavorites,expenses:expenses,weekBudget:weekBudget,monthBudget:monthBudget,budgetSchedule:budgetSchedule};
+  if (!defaultsRef.current) defaultsRef.current = latest.current;
+
+  function withDefaults(d) {
+    var out = Object.assign({}, defaultsRef.current);
+    Object.keys(d || {}).forEach(function(k) { if (d[k] !== null && d[k] !== undefined) out[k] = d[k]; });
+    return out;
+  }
+
+  /* Ouvrir un espace. opts.fresh : groupe tout juste créé ; opts.seed : données de départ */
+  function openSpace(newMode, newKey, opts) {
+    var o = opts || {};
+    var s = {mode:newMode, key:newKey, base:null, ready:false, busy:false, again:false, fails:0, retry:null};
+    sess.current = s;
+    setLoaded(false);
+    setLoadState("loading");
+    setSyncStatus("idle");
+    function start(data, base) {
+      ReactDOM.unstable_batchedUpdates(function() {
+        applyData(data);
+        setLoaded(true);
+        setLoadState("ready");
+      });
+      s.base = base;
+      s.ready = true;
     }
-    // Timeout fallback — never stay stuck
-    var timeout = setTimeout(function() { finish(null); }, 3000);
+    if (newMode !== "group" || !newKey) {
+      var perso = withDefaults(loadPersonal());
+      start(perso, perso);
+      return;
+    }
+    kvGetRetry(SKEY_GROUP_PREFIX + newKey, 3).then(function(d) {
+      if (sess.current !== s) return;
+      if (!d && !o.fresh) { setLoadState("missing"); return; }
+      if (!d) { start(o.seed ? withDefaults(o.seed) : withDefaults({planner:{}}), null); return; }
+      var remote = withDefaults(d);
+      var c = readCache(newKey);
+      var data = remote;
+      if (c && c.dirty && c.base) {
+        /* Modifications faites hors connexion, jamais envoyées : on les réintègre */
+        var cb = withDefaults(c.base), cd = withDefaults(c.data);
+        if (c.noMedia) { cb.recipeMedia = remote.recipeMedia; cd.recipeMedia = remote.recipeMedia; }
+        data = mergeSpace(cb, remote, cd);
+      } else {
+        writeCache(newKey, remote, null, false);
+      }
+      start(data, remote);
+    }).catch(function() {
+      if (sess.current === s) setLoadState("error");
+    });
+  }
+
+  /* Enregistrer l'espace ouvert (et récupérer les changements des autres membres) */
+  function saveNow() {
+    var s = sess.current;
+    if (!s || !s.ready) return;
+    var local = latest.current;
+    if (s.mode !== "group") {
+      if (same(local, s.base)) return;
+      if (savePersonal(local)) { s.base = local; flashSaved(); }
+      else { setSyncStatus("err"); toast("Mémoire de l'appareil pleine : modification non enregistrée", "err"); }
+      return;
+    }
+    if (s.busy) {
+      s.again = true;
+      if (s.base && !same(local, s.base)) writeCache(s.key, local, s.base, true);
+      return;
+    }
+    s.busy = true;
+    clearTimeout(s.retry);
+    var changed = !same(local, s.base);
+    if (changed) {
+      setSyncStatus("saving");
+      if (s.base) writeCache(s.key, local, s.base, true);
+    }
+    syncGroup(s.key, s.base, local).then(function(merged) {
+      s.busy = false;
+      s.fails = 0;
+      if (sess.current !== s) {
+        /* L'utilisateur a changé d'espace entre-temps */
+        var c = readCache(s.key);
+        if (c && c.dirty && same(c.data, JSON.parse(JSON.stringify(local)))) writeCache(s.key, merged, null, false);
+        return;
+      }
+      s.base = merged;
+      var now = latest.current;
+      var next = mergeSpace(local, merged, now);
+      if (!same(next, now)) ReactDOM.unstable_batchedUpdates(function() { applyData(next); });
+      var pending = !same(next, merged);
+      writeCache(s.key, next, merged, pending);
+      if (changed) flashSaved(); else setSyncStatus("idle");
+      if (s.again || pending) { s.again = false; s.retry = setTimeout(saveNow, 500); }
+    }).catch(function() {
+      s.busy = false;
+      s.again = false;
+      if (sess.current !== s) return;
+      s.fails++;
+      if (!same(latest.current, s.base)) {
+        if (s.base) writeCache(s.key, latest.current, s.base, true);
+        setSyncStatus("err");
+        s.retry = setTimeout(saveNow, Math.min(60000, 4000 * s.fails));
+      }
+    });
+  }
+  function flashSaved() {
+    var s = sess.current;
+    setSyncStatus("ok");
+    setSavedOk(true);
+    setTimeout(function() {
+      setSavedOk(false);
+      if (sess.current === s) setSyncStatus(function(x) { return x === "ok" ? "idle" : x; });
+    }, 1600);
+  }
+
+  /* Démarrage */
+  useEffect(function() {
     var initMode = getLocalMode();
     var initKey  = getLocalGroupKey();
-    loadData(initMode, initKey).then(function(d) {
-      clearTimeout(timeout);
-      finish(d);
-    }).catch(function() {
-      clearTimeout(timeout);
-      finish(null);
-    });
-    /* Reconnexion auto au groupe actif */
     if (initMode === "group" && initKey) {
       loadGroupMeta(initKey).then(function(meta) {
-        if (meta) {
-          addToGroupsList(meta); /* s'assurer qu'il est dans la liste */
-          setGroupMeta(meta);
-        } else {
-          /* Meta introuvable — repasser en mode personnel */
-          setLocalMode("personal");
-          setLocalGroupKey(null);
-        }
-      }).catch(function() {
-        /* Fallback : essayer la copie locale */
-        var localMeta = lsGet("matable_meta_local_" + initKey);
-        if (localMeta) setGroupMeta(localMeta);
-        else { setLocalMode("personal"); setLocalGroupKey(null); }
+        if (!sess.current || sess.current.key !== initKey) return;
+        if (meta) addToGroupsList(meta);
+        setGroupMeta(meta || {code:initKey, name:"Groupe " + initKey});
       });
+      openSpace("group", initKey);
+    } else {
+      if (initMode === "group") { setMode("personal"); setLocalMode("personal"); }
+      openSpace("personal", null);
     }
     try {
       var savedAuthor = window.localStorage.getItem("matable_author");
@@ -1015,21 +1280,26 @@ function App() {
     } catch(e) {}
   }, []);
 
+  /* Enregistrement automatique à chaque modification */
   useEffect(function() {
-    if (!loaded) return;
-    var timer = setTimeout(function() {
-      setSyncStatus("saving");
-      saveData({planner:planner,recipes:recipes,catalogue:catalogue,lists:lists,activeList:activeList,profiles:profiles,themeId:themeId,recipeMedia:recipeMedia,favorites:favorites,listTemplates:listTemplates,catFavorites:catFavorites,expenses:expenses,weekBudget:weekBudget,monthBudget:monthBudget,budgetSchedule:budgetSchedule}, mode, groupKey).then(function(){
-        setSyncStatus("ok");
-        setSavedOk(true);
-        setTimeout(function(){ setSavedOk(false); setSyncStatus("idle"); }, 1600);
-      }).catch(function(){
-        setSyncStatus("err");
-        setTimeout(function(){ setSyncStatus("idle"); }, 2000);
-      });
-    }, 800);
+    var s = sess.current;
+    if (!loaded || !s || !s.ready || same(latest.current, s.base)) return;
+    var timer = setTimeout(saveNow, 800);
     return function() { clearTimeout(timer); };
-  }, [planner, recipes, catalogue, lists, activeList, profiles, themeId, recipeMedia, loaded, expenses, weekBudget, monthBudget]);
+  }, [planner, recipes, catalogue, lists, activeList, profiles, themeId, recipeMedia, favorites, listTemplates, catFavorites, expenses, weekBudget, monthBudget, budgetSchedule, loaded]);
+
+  /* Retour dans l'app ou réseau rétabli : resynchroniser. Fermeture : ne rien perdre */
+  useEffect(function() {
+    function onVis() { saveNow(); }
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pagehide", onVis);
+    window.addEventListener("online", onVis);
+    return function() {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pagehide", onVis);
+      window.removeEventListener("online", onVis);
+    };
+  }, []);
 
   useEffect(function() {
     if (!listSearch.trim()) { setListResults([]); return; }
@@ -1071,34 +1341,49 @@ function App() {
 
   function applyData(d) {
     if (!d) return;
-    if (d.planner) setPlanner(d.planner);
-    if (d.recipes) setRecipes(d.recipes);
-    if (d.catalogue) setCatalogue(d.catalogue);
-    if (d.lists) setLists(d.lists);
-    if (d.activeList) setActiveList(d.activeList);
-    if (d.profiles) setProfiles(d.profiles);
-    if (d.recipeMedia) setRecipeMedia(d.recipeMedia);
-    if (d.themeId) setThemeId(d.themeId);
-    if (d.favorites) setFavorites(d.favorites);
-    if (d.listTemplates) setListTemplates(d.listTemplates);
-    if (d.catFavorites) setCatFavorites(d.catFavorites);
-    if (d.budgetSchedule) setBudgetSchedule(d.budgetSchedule);
-    if (d.expenses) setExpenses(d.expenses);
-    if (d.weekBudget) setWeekBudget(d.weekBudget);
-    if (d.monthBudget) setMonthBudget(d.monthBudget);
+    if (d.planner !== undefined && d.planner !== null) setPlanner(d.planner);
+    if (d.recipes !== undefined && d.recipes !== null) setRecipes(d.recipes);
+    if (d.catalogue !== undefined && d.catalogue !== null) setCatalogue(d.catalogue);
+    if (d.lists !== undefined && d.lists !== null) setLists(d.lists);
+    if (d.activeList !== undefined && d.activeList !== null) setActiveList(d.activeList);
+    if (d.profiles !== undefined && d.profiles !== null) setProfiles(d.profiles);
+    if (d.recipeMedia !== undefined && d.recipeMedia !== null) setRecipeMedia(d.recipeMedia);
+    if (d.themeId !== undefined && d.themeId !== null) setThemeId(d.themeId);
+    if (d.favorites !== undefined && d.favorites !== null) setFavorites(d.favorites);
+    if (d.listTemplates !== undefined && d.listTemplates !== null) setListTemplates(d.listTemplates);
+    if (d.catFavorites !== undefined && d.catFavorites !== null) setCatFavorites(d.catFavorites);
+    if (d.budgetSchedule !== undefined && d.budgetSchedule !== null) setBudgetSchedule(d.budgetSchedule);
+    if (d.expenses !== undefined && d.expenses !== null) setExpenses(d.expenses);
+    if (d.weekBudget !== undefined && d.weekBudget !== null) setWeekBudget(d.weekBudget);
+    if (d.monthBudget !== undefined && d.monthBudget !== null) setMonthBudget(d.monthBudget);
   }
 
-  function switchMode(newMode, newKey, newMeta) {
+  function switchMode(newMode, newKey, newMeta, opts) {
+    saveNow(); /* enregistrer l'espace qu'on quitte */
     setMode(newMode);
     setLocalMode(newMode);
     setGroupKey(newKey || null);
     setLocalGroupKey(newKey || null);
     setGroupMeta(newMeta || null);
-    setLoaded(false);
-    loadData(newMode, newKey).then(function(d) {
-      applyData(d);
-      setLoaded(true);
-    }).catch(function() { setLoaded(true); });
+    setMessages([]);
+    openSpace(newMode, newKey || null, opts);
+  }
+  function retryLoad() { openSpace(mode, groupKey); }
+  function recoverFrom(data, msg) {
+    openSpace("group", groupKey, {fresh:true, seed:data});
+    toast(msg);
+  }
+  function recoverServerBackup() {
+    var code = groupKey;
+    setGroupLoading(true);
+    listBackups(code).then(function(list) {
+      if (!list.length) return null;
+      return restoreBackup(code, list[0].id);
+    }).then(function(d) {
+      setGroupLoading(false);
+      if (d) { openSpace("group", code); toast("Sauvegarde restaurée"); }
+      else toast("Aucune sauvegarde sur le serveur", "err");
+    }).catch(function() { setGroupLoading(false); toast("Serveur injoignable, réessayez", "err"); });
   }
 
   function handleCreateGroup() {
@@ -1112,7 +1397,7 @@ function App() {
       setGroupView("created");
       setGroupMeta(meta);
       toast("Groupe " + meta.name + " créé !");
-      switchMode("group", code, meta);
+      switchMode("group", code, meta, {fresh:true});
     }).catch(function() {
       setGroupLoading(false);
       toast("Erreur création groupe", "err");
@@ -1125,15 +1410,8 @@ function App() {
     setGroupLoading(true);
     /* Retry 3 fois avec délai croissant — robuste sur iOS Safari */
     function tryJoin(attempt) {
-      return fetch("/api/kv-get?key=" + encodeURIComponent("matable_meta_" + code) + "&_=" + Date.now())
-        .then(function(r) {
-          if (!r.ok) return {value: null};
-          return r.text().then(function(t) {
-            try { return JSON.parse(t); } catch(e) { return {value: null}; }
-          });
-        })
-        .then(function(d) {
-          var meta = d && d.value ? d.value : null;
+      return kvGet("matable_meta_" + code)
+        .then(function(meta) {
           if (meta) {
             addToGroupsList(meta);   /* mémoriser pour reconnexion auto */
             lsSet("matable_meta_local_" + code, meta); /* copie locale */
@@ -1172,6 +1450,50 @@ function App() {
   }
 
   function isAdmin() { return groupMeta && groupMeta.createdBy === userId; }
+  function openBackupManager() {
+    setBackupLoading(true);
+    setBackupOpen(true);
+    listBackups(groupKey).then(function(list) {
+      setBackupList(list);
+      setBackupLoading(false);
+    }).catch(function() {
+      setBackupList([]);
+      setBackupLoading(false);
+      toast("Serveur injoignable, réessayez", "err");
+    });
+  }
+  function doRestore(bKey, dateStr) {
+    askConfirm(
+      "Restaurer la sauvegarde du " + dateStr + " ?",
+      "Les données actuelles du groupe seront remplacées pour tous les membres. Une copie de l'état actuel est gardée dans la liste.",
+      function() {
+        var s = sess.current;
+        if (!s || !s.ready || s.busy) { toast("Enregistrement en cours, réessayez dans un instant", "err"); return; }
+        s.busy = true; /* suspend les enregistrements pendant la restauration */
+        setRestoring(true);
+        restoreBackup(s.key, bKey).then(function(data) {
+          s.busy = false;
+          setRestoring(false);
+          if (sess.current !== s) return;
+          if (data) {
+            var full = withDefaults(data);
+            s.base = full;
+            ReactDOM.unstable_batchedUpdates(function() { applyData(full); });
+            writeCache(s.key, full, null, false);
+            setBackupOpen(false);
+            toast("✅ Données restaurées au " + dateStr);
+          } else {
+            toast("Sauvegarde introuvable", "err");
+          }
+        }).catch(function() {
+          s.busy = false;
+          setRestoring(false);
+          toast("Erreur lors de la restauration", "err");
+        });
+      },
+      "Restaurer"
+    );
+  }
 
   function openMessages() {
     if (!groupKey) return;
@@ -1180,7 +1502,7 @@ function App() {
       setMessages(msgs);
       setLastReadMsg(msgs.length);
       try { window.localStorage.setItem("matable_lastread_" + groupKey, String(msgs.length)); } catch(e) {}
-    });
+    }).catch(function() { toast("Messages indisponibles, réessayez", "err"); });
   }
   function sendMessage() {
     if (!msgInput.trim() || !groupKey || msgSending) return;
@@ -1196,7 +1518,7 @@ function App() {
         setMsgInput("");
         setMsgSending(false);
       });
-    }).catch(function() { setMsgSending(false); });
+    }).catch(function() { setMsgSending(false); toast("Message non envoyé, réessayez", "err"); });
   }
   function deleteMessage(msgId) {
     if (!groupKey) return;
@@ -1205,13 +1527,13 @@ function App() {
       return saveMessages(groupKey, updated).then(function() {
         setMessages(updated);
       });
-    });
+    }).catch(function() { toast("Suppression impossible, réessayez", "err"); });
   }
   function refreshMessages() {
     if (!groupKey) return;
     loadMessages(groupKey).then(function(msgs) {
       setMessages(msgs);
-    });
+    }).catch(function() { toast("Messages indisponibles, réessayez", "err"); });
   }
   function unreadCount() {
     if (!groupKey || !msgAuthorSet) return 0;
@@ -1251,7 +1573,7 @@ function App() {
   function deleteTemplate(tplId) {
     setListTemplates(function(p) { return p.filter(function(t) { return t.id !== tplId; }); });
   }
-  function askConfirm(label, detail, onConfirm) { setConfirmDel({label:label, detail:detail, onConfirm:onConfirm}); }
+  function askConfirm(label, detail, onConfirm, btn) { setConfirmDel({label:label, detail:detail, onConfirm:onConfirm, btn:btn}); }
   function toggleSel(id) { setSelIds(function(s){ var n=Object.assign({},s); n[id]?delete n[id]:(n[id]=true); return n; }); }
   function selectAll(ids) { var n={}; ids.forEach(function(id){ n[id]=true; }); setSelIds(n); }
   function clearSel() { setSelIds({}); setSelMode(null); }
@@ -1397,7 +1719,7 @@ function App() {
   }).sort(function(a,b){ return a.name.localeCompare(b.name, "fr"); });
   var todayKey = dayKey(new Date());
 
-  if (!loaded) {
+  if (loadState === "loading") {
     return (
       <div style={{minHeight:"100vh",background:t.bg,display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"Nunito,sans-serif",color:t.text2}}>
         <div style={{textAlign:"center"}}>
@@ -1486,6 +1808,9 @@ function App() {
   var _genWYear = _genWk.split("-W")[0];
   var _genWLabel = "S" + _genWNum + " " + _genWYear;
   var _genWExists = lists.find(function(l){ return l.type==="week" && l.weekKey===_genWk; });
+  var devCopy = loadState === "missing" && groupKey ? readCache(groupKey) : null;
+  var devCopyLabel = devCopy ? "Restaurer la copie de cet appareil (" + devCopy.data.recipes.length + " recettes, " + new Date(devCopy.ts).toLocaleDateString("fr-FR") + ")" : "";
+  var blockName = groupMeta ? groupMeta.name : "du groupe";
   var genBtnLabel = "🛒 " + (_genWExists ? "Mettre a jour Courses " : "Generer Courses ") + _genWLabel;
   return (
     <div style={{minHeight:"100vh",background:t.bg,fontFamily:"Nunito,sans-serif",color:t.text,paddingBottom:100,position:"relative"}}>
@@ -1493,6 +1818,39 @@ function App() {
       {notif && (
         <div style={{position:"fixed",top:16,left:"50%",transform:"translateX(-50%)",background:notif.type==="err"?WARN:OK,color:"#fff",padding:"10px 20px",borderRadius:14,fontWeight:800,fontSize:13,zIndex:999,boxShadow:"0 4px 20px rgba(0,0,0,.3)",whiteSpace:"nowrap"}}>
           {notif.msg}
+        </div>
+      )}
+
+      {/* ══ ESPACE NON CHARGÉ : aucune saisie possible, rien n'est écrasé ══ */}
+      {loadState !== "ready" && (
+        <div style={{position:"fixed",inset:0,background:t.bg,zIndex:290,display:"flex",alignItems:"center",justifyContent:"center",padding:24}}>
+          <div style={{width:"100%",maxWidth:380,textAlign:"center"}}>
+            <div style={{fontSize:40,marginBottom:12}}>{"🍽"}</div>
+            {loadState === "error" && (
+              <div>
+                <div style={{fontFamily:"Georgia,serif",fontSize:19,fontWeight:700,marginBottom:8}}>{"Serveur injoignable"}</div>
+                <p style={{fontSize:13,color:t.text2,lineHeight:1.5,marginBottom:20}}>{"Les données de " + blockName + " n'ont pas pu être chargées. Rien n'a été modifié. Vérifiez la connexion puis réessayez."}</p>
+                <button onClick={retryLoad} style={{width:"100%",border:"none",borderRadius:14,padding:"13px 16px",marginBottom:10,cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,background:t.acc,color:"#fff"}}>{"Réessayer"}</button>
+                <button onClick={function(){switchMode("personal",null,null);}} style={{width:"100%",border:"none",borderRadius:14,padding:"13px 16px",marginBottom:10,cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,background:t.bg,color:t.text,boxShadow:nSm(t)}}>{"Ouvrir mon espace personnel"}</button>
+              </div>
+            )}
+            {loadState === "missing" && (
+              <div>
+                <div style={{fontFamily:"Georgia,serif",fontSize:19,fontWeight:700,marginBottom:8}}>{"Données du groupe introuvables"}</div>
+                <p style={{fontSize:13,color:t.text2,lineHeight:1.5,marginBottom:20}}>{"Le serveur répond, mais il ne contient plus les données de " + blockName + "."}</p>
+                {devCopy && <button onClick={function(){recoverFrom(devCopy.data, "Copie de l'appareil restaurée");}} style={{width:"100%",border:"none",borderRadius:14,padding:"13px 16px",marginBottom:10,cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,background:t.acc,color:"#fff"}}>{devCopyLabel}</button>}
+                <button disabled={groupLoading} onClick={recoverServerBackup} style={{width:"100%",border:"none",borderRadius:14,padding:"13px 16px",marginBottom:10,cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,background:t.bg,color:t.text,boxShadow:nSm(t)}}>{groupLoading ? "Recherche..." : "Chercher une sauvegarde sur le serveur"}</button>
+                <button onClick={retryLoad} style={{width:"100%",border:"none",borderRadius:14,padding:"13px 16px",marginBottom:10,cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,background:t.bg,color:t.text,boxShadow:nSm(t)}}>{"Réessayer"}</button>
+                <button onClick={function(){askConfirm("Repartir à neuf ?","Le groupe redémarre avec le catalogue et les recettes de départ, pour tous les membres. Vérifiez d'abord qu'aucun autre membre n'a de copie sur son appareil.",function(){recoverFrom(null,"Groupe réinitialisé");},"Repartir à neuf");}} style={{width:"100%",border:"none",borderRadius:14,padding:"13px 16px",marginBottom:10,cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,background:t.bg,color:t.text,boxShadow:nSm(t)}}>{"Repartir à neuf avec ce groupe"}</button>
+                <button onClick={function(){switchMode("personal",null,null);}} style={{width:"100%",border:"none",borderRadius:14,padding:"13px 16px",marginBottom:10,cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:14,background:t.bg,color:t.text,boxShadow:nSm(t)}}>{"Ouvrir mon espace personnel"}</button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {loadState === "ready" && syncStatus === "err" && mode === "group" && (
+        <div style={{background:WARN,color:"#fff",fontSize:12,fontWeight:700,textAlign:"center",padding:"8px 14px"}}>
+          {"Hors connexion : vos modifications sont gardées sur cet appareil et seront envoyées automatiquement."}
         </div>
       )}
 
@@ -2935,6 +3293,14 @@ function App() {
                 },
                   React.createElement('span', {style:{fontSize:18}}, "+"),
                   React.createElement('span', {style:{fontSize:13,color:t.text3,fontWeight:700}}, "Créer ou rejoindre un groupe")
+                ),
+                /* Bouton backup — admin uniquement */
+                mode==="group" && groupKey && isAdmin() && React.createElement('button', {
+                  onClick: function(){setSettingsOpen(false); openBackupManager();},
+                  style:{width:"100%",background:t.bg,border:"1.5px dashed #f59e0b",borderRadius:14,padding:"10px 16px",cursor:"pointer",display:"flex",alignItems:"center",gap:10,textAlign:"left",fontFamily:"Nunito,sans-serif",marginTop:4}
+                },
+                  React.createElement('span', {style:{fontSize:18}}, "🗄️"),
+                  React.createElement('span', {style:{fontSize:13,color:"#f59e0b",fontWeight:700}}, "Gérer les sauvegardes")
                 )
               );
             })()}
@@ -3175,7 +3541,37 @@ function App() {
         </div>
       )}
 
-      {/* ══ MODALE CRÉATION RAPIDE CATALOGUE ══ */}
+      {/* ══ MODALE SAUVEGARDES 15 JOURS ══ */}
+      {backupOpen && (
+        <div onClick={function(){setBackupOpen(false);}} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.55)",zIndex:500,display:"flex",alignItems:"flex-end",justifyContent:"center"}}>
+          <div onClick={function(e){e.stopPropagation();}} style={{background:t.bg,borderRadius:"22px 22px 0 0",padding:"20px 18px 40px",width:"100%",maxWidth:480,boxShadow:"0 -4px 24px rgba(0,0,0,.2)",maxHeight:"80vh",overflowY:"auto"}}>
+            <div style={{width:36,height:4,borderRadius:2,background:t.s1,margin:"0 auto 16px"}}/>
+            <div style={{fontFamily:"Georgia,serif",fontSize:16,fontWeight:700,color:t.text,marginBottom:4}}>{"🗄️ Sauvegardes — " + (groupMeta?groupMeta.name:"")}</div>
+            <div style={{fontSize:12,color:t.text3,marginBottom:16}}>{"15 dernières sauvegardes · Restauration réservée à l'administrateur"}</div>
+            {backupLoading && <div style={{textAlign:"center",padding:20,color:t.text3,fontSize:13}}>{"Chargement des sauvegardes..."}</div>}
+            {!backupLoading && backupList.length===0 && (
+              <div style={{textAlign:"center",padding:20,color:t.text3,fontSize:13}}>{"Aucune sauvegarde pour le moment. Une sauvegarde est créée automatiquement avant la première modification de chaque journée."}</div>
+            )}
+            {!backupLoading && backupList.map(function(b) {
+              var label = b.label ? b.label : "Début de journée";
+              var dateLabel = new Date(b.ts).toLocaleDateString("fr-FR",{weekday:"long",day:"numeric",month:"long"}) + " à " + new Date(b.ts).toLocaleTimeString("fr-FR",{hour:"2-digit",minute:"2-digit"});
+              return (
+                <div key={b.id} style={{background:t.s2,borderRadius:12,padding:"12px 14px",marginBottom:8,display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+                  <div>
+                    <div style={{fontWeight:800,fontSize:13,color:t.text}}>{label}</div>
+                    <div style={{fontSize:11,color:t.text3}}>{dateLabel + " · " + b.recipesCount + " recette" + (b.recipesCount>1?"s":"")}</div>
+                  </div>
+                  <button onClick={function(){doRestore(b.id, dateLabel);}} disabled={restoring} style={{background:"#f59e0b",border:"none",borderRadius:10,padding:"8px 14px",cursor:restoring?"not-allowed":"pointer",color:"#fff",fontWeight:800,fontSize:12,fontFamily:"Nunito,sans-serif",opacity:restoring?.6:1}}>
+                    {restoring ? "..." : "Restaurer"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+            {/* ══ MODALE CRÉATION RAPIDE CATALOGUE ══ */}
       {quickAddOpen && quickAddForm && (
         <div onClick={function(){setQuickAddOpen(false);}} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.5)",zIndex:400,display:"flex",alignItems:"flex-end",justifyContent:"center"}}>
           <div onClick={function(e){e.stopPropagation();}} style={{background:t.bg,borderRadius:"22px 22px 0 0",padding:"20px 18px 40px",width:"100%",maxWidth:480,boxShadow:"0 -4px 24px "+t.s1}}>
@@ -3340,13 +3736,13 @@ function App() {
       )}
 
       {confirmDel && (
-        <div onClick={function(){setConfirmDel(null);}} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.5)",zIndex:300,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
+        <div onClick={function(){setConfirmDel(null);}} style={{position:"fixed",inset:0,background:"rgba(0,0,0,.5)",zIndex:600,display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
           <div onClick={function(e){e.stopPropagation();}} style={{background:t.bg,borderRadius:22,padding:"24px 22px",width:"100%",maxWidth:360,boxShadow:"0 10px 40px rgba(0,0,0,.3)"}}>
             <div style={{fontFamily:"Georgia,serif",fontSize:17,fontWeight:700,marginBottom:8,color:t.text}}>{confirmDel.label}</div>
             {confirmDel.detail && <p style={{fontSize:13,color:t.text2,marginBottom:16,lineHeight:1.5}}>{confirmDel.detail}</p>}
             <div style={{display:"flex",gap:10}}>
               <button onClick={function(){setConfirmDel(null);}} style={{flex:1,padding:"11px 0",borderRadius:13,border:"none",cursor:"pointer",background:t.bg,boxShadow:nSm(t),fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:13,color:t.text2}}>Annuler</button>
-              <button onClick={function(){confirmDel.onConfirm();setConfirmDel(null);}} style={{flex:1,padding:"11px 0",borderRadius:13,border:"none",cursor:"pointer",background:WARN,fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:13,color:"#fff"}}>Supprimer</button>
+              <button onClick={function(){confirmDel.onConfirm();setConfirmDel(null);}} style={{flex:1,padding:"11px 0",borderRadius:13,border:"none",cursor:"pointer",background:WARN,fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:13,color:"#fff"}}>{confirmDel.btn || "Supprimer"}</button>
             </div>
           </div>
         </div>
