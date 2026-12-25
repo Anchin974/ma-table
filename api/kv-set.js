@@ -15,6 +15,23 @@ export default async function handler(req, res) {
   var value = req.body && req.body.value;
   if (!key) return res.status(400).json({ error: "Parametre key manquant" });
 
+  /* Photos : effacement différé de 90 jours, ou annulation de cet effacement */
+  var op = req.body.op;
+  if (op) {
+    if (String(key).indexOf("matable_img_") !== 0 || (op !== "expire" && op !== "persist")) {
+      return res.status(400).json({ error: "Operation refusee" });
+    }
+    try {
+      var path = op === "expire" ? "/expire/" + encodeURIComponent(key) + "/7776000" : "/persist/" + encodeURIComponent(key);
+      var r = await fetch(url + path, { method: "POST", headers: { Authorization: "Bearer " + token } });
+      var d = await r.json();
+      if (!r.ok || d.error) return res.status(502).json({ error: "Upstash: " + (d.error || r.status) });
+      return res.status(200).json({ ok: true });
+    } catch (err) {
+      return res.status(502).json({ error: "Erreur KV: " + err.message });
+    }
+  }
+
   var remove = value === null || value === undefined;
   if (remove && String(key).indexOf("matable_bkp_") !== 0) {
     return res.status(400).json({ error: "Valeur vide refusee" });
