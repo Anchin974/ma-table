@@ -3943,10 +3943,49 @@ function FbPhoto(props) {
   );
 }
 
+/* Photo en plein écran : toucher la photo pour zoomer, ✕ ou le fond pour fermer */
+function PhotoViewer(props) {
+  var _z = useState(false); var zoom = _z[0]; var setZoom = _z[1];
+  var box = useRef(null);
+  var point = useRef({x: 0.5, y: 0.5});
+  useEffect(function() {
+    function onKey(e) { if (e.key === "Escape") props.onClose(); }
+    var old = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    window.addEventListener("keydown", onKey);
+    return function() { document.body.style.overflow = old; window.removeEventListener("keydown", onKey); };
+  }, []);
+  useEffect(function() {
+    /* Centrer le zoom sur l'endroit touché */
+    var b = box.current;
+    if (!zoom || !b) return;
+    b.scrollLeft = b.scrollWidth * point.current.x - b.clientWidth / 2;
+    b.scrollTop = b.scrollHeight * point.current.y - b.clientHeight / 2;
+  }, [zoom]);
+  function onImg(e) {
+    e.stopPropagation();
+    var r = e.currentTarget.getBoundingClientRect();
+    point.current = {x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, w: zoom ? point.current.w : r.width};
+    setZoom(!zoom);
+  }
+  function close(e) { e.stopPropagation(); props.onClose(); }
+  var imgStyle = zoom
+    ? {width:point.current.w * 2.5,maxWidth:"none",flexShrink:0,display:"block",margin:"auto",cursor:"zoom-out"}
+    : {maxWidth:"100%",maxHeight:"100%",display:"block",margin:"auto",objectFit:"contain",cursor:"zoom-in"};
+  return ReactDOM.createPortal(
+    <div role="dialog" aria-label={props.alt} onClick={close} style={{position:"fixed",inset:0,zIndex:900,background:"rgba(0,0,0,.94)"}}>
+      <div ref={box} style={{position:"absolute",inset:0,overflow:zoom?"auto":"hidden",WebkitOverflowScrolling:"touch",display:"flex"}}>
+        <img src={props.src} alt={props.alt} onClick={onImg} style={imgStyle} />
+      </div>
+      <button aria-label="Fermer" onClick={close} style={{position:"absolute",top:"calc(12px + env(safe-area-inset-top, 0px))",right:14,width:44,height:44,borderRadius:22,border:"none",background:"rgba(0,0,0,.65)",color:"#fff",fontSize:20,fontWeight:900,cursor:"pointer"}}>✕</button>
+      {!zoom && <div style={{position:"absolute",left:0,right:0,bottom:"calc(16px + env(safe-area-inset-bottom, 0px))",textAlign:"center",color:"#fff",fontSize:13,fontWeight:700,textShadow:"0 1px 4px #000",pointerEvents:"none"}}>{props.alt + " · toucher la photo pour zoomer"}</div>}
+    </div>, document.body);
+}
 /* Image enregistrée : en clair, ou référence chargée à la demande */
 function StoredImg(props) {
   var _d = useState(null); var data = _d[0]; var setData = _d[1];
   var _e = useState(""); var err = _e[0]; var setErr = _e[1];
+  var _f = useState(false); var full = _f[0]; var setFull = _f[1];
   var _n = useState(0); var tries = _n[0]; var setTries = _n[1];
   useEffect(function() {
     var live = true;
@@ -3963,7 +4002,9 @@ function StoredImg(props) {
   }
   return (
     <div style={{position:"relative"}}>
-      <img src={data} alt={props.alt} style={props.style} />
+      <img src={data} alt={props.alt} onClick={function(){setFull(true);}} style={Object.assign({}, props.style, {cursor:"zoom-in"})} />
+      <span style={{position:"absolute",right:8,bottom:8,background:"rgba(0,0,0,.55)",color:"#fff",borderRadius:10,padding:"3px 8px",fontSize:12,fontWeight:800,pointerEvents:"none"}}>⤢</span>
+      {full && <PhotoViewer src={data} alt={props.alt} onClose={function(){setFull(false);}}/>}
       {props.shared && isInline(props.src) && <span style={{position:"absolute",left:8,bottom:8,background:"rgba(0,0,0,.6)",color:"#fff",borderRadius:10,padding:"3px 9px",fontSize:11,fontWeight:700}}>{"⏳ Envoi en attente"}</span>}
     </div>
   );
