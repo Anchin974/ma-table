@@ -285,16 +285,16 @@ function kvParse(r) {
     return d;
   });
 }
-function kvGet(key) {
-  return withTimeout(fetch("/api/kv-get?key=" + encodeURIComponent(key) + "&_=" + Date.now()).then(kvParse), 12000)
+function kvGet(key, ms) {
+  return withTimeout(fetch("/api/kv-get?key=" + encodeURIComponent(key) + "&_=" + Date.now()).then(kvParse), ms || 12000)
     .then(function(d) { return d.value === undefined ? null : d.value; });
 }
-function kvSet(key, data) {
+function kvSet(key, data, ms) {
   return withTimeout(fetch("/api/kv-set", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify({key: key, value: data})
-  }).then(kvParse), 20000).then(function(d) {
+  }).then(kvParse), ms || 20000).then(function(d) {
     if (d.ok !== true) throw new Error("Ecriture refusee");
     return true;
   });
@@ -412,14 +412,115 @@ function savePersonal(d) {
   } catch(e) { return false; }
 }
 
+/* ── Photos et fichiers du groupe : une clé par photo ───────────────
+   recipeMedia ne contient qu'une référence "img:CODE:id". Une photo encore
+   en clair ("data:...") n'est pas envoyée : elle attend sur l'appareil. */
+function isRef(v) { return typeof v === "string" && v.indexOf("img:") === 0; }
+function isInline(v) { return typeof v === "string" && v.indexOf("data:") === 0; }
+function refKey(ref) { var p = ref.split(":"); return "matable_img_" + p[1] + "_" + p[2]; }
+/* Applique fn à chaque photo/fichier ; fn renvoie la valeur à garder, ou null pour retirer */
+function mapMedia(rm, fn) {
+  var out = {}, changed = false;
+  Object.keys(rm || {}).forEach(function(rid) {
+    var m = rm[rid] || {}, n = Object.assign({}, m), c = false;
+    if (m.photo) {
+      var p = fn(m.photo);
+      if (p !== m.photo) { c = true; if (p) n.photo = p; else delete n.photo; }
+    }
+    if (m.stepPhotos) {
+      var sp = {}, cs = false;
+      Object.keys(m.stepPhotos).forEach(function(k) {
+        var v = fn(m.stepPhotos[k]);
+        if (v !== m.stepPhotos[k]) cs = true;
+        if (v) sp[k] = v;
+      });
+      if (cs) { c = true; if (Object.keys(sp).length) n.stepPhotos = sp; else delete n.stepPhotos; }
+    }
+    if (m.files) {
+      var fl = [], cf = false;
+      m.files.forEach(function(f) {
+        var v = fn(f.data);
+        if (v === f.data) { fl.push(f); return; }
+        cf = true;
+        if (v) fl.push(Object.assign({}, f, {data: v}));
+      });
+      if (cf) { c = true; if (fl.length) n.files = fl; else delete n.files; }
+    }
+    if (!c) { out[rid] = m; return; }
+    changed = true;
+    if (Object.keys(n).length) out[rid] = n;
+  });
+  return changed ? out : (rm || {});
+}
+function inlineMedia(rm) {
+  var list = [];
+  mapMedia(rm, function(v) { if (isInline(v)) list.push(v); return v; });
+  return list;
+}
+function withoutInline(d) {
+  var rm = mapMedia(d.recipeMedia, function(v) { return isInline(v) ? null : v; });
+  return rm === d.recipeMedia ? d : Object.assign({}, d, {recipeMedia: rm});
+}
+/* Références utilisées par des recettes existantes */
+function mediaRefs(d) {
+  var set = {}, rm = {};
+  if (!d) return set;
+  (d.recipes || []).forEach(function(r) { if (d.recipeMedia && d.recipeMedia[r.id]) rm[r.id] = d.recipeMedia[r.id]; });
+  mapMedia(rm, function(v) { if (isRef(v)) set[v] = true; return v; });
+  return set;
+}
+/* "expire" : effacement dans 90 jours ; "persist" : annule cet effacement */
+function kvTouch(ref, op) {
+  return withTimeout(fetch("/api/kv-set", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({key: refKey(ref), op: op})
+  }).then(kvParse), 12000).catch(function() {});
+}
+/* Copie des photos déjà vues, pour les relire sans réseau */
+var imgMem = {}, imgWait = {};
+function imgDb(mode, fn) {
+  return new Promise(function(resolve) {
+    try {
+      var rq = window.indexedDB.open("matable_img", 1);
+      rq.onupgradeneeded = function() { rq.result.createObjectStore("img"); };
+      rq.onerror = function() { resolve(null); };
+      rq.onsuccess = function() {
+        try {
+          var q = fn(rq.result.transaction("img", mode).objectStore("img"));
+          q.onsuccess = function() { resolve(q.result === undefined ? null : q.result); rq.result.close(); };
+          q.onerror = function() { resolve(null); rq.result.close(); };
+        } catch(e) { resolve(null); }
+      };
+    } catch(e) { resolve(null); }
+  });
+}
+function putImage(ref, data) {
+  imgMem[ref] = data;
+  imgDb("readwrite", function(st) { return st.put(data, ref); });
+}
+function getImage(ref) {
+  if (imgMem[ref]) return Promise.resolve(imgMem[ref]);
+  if (imgWait[ref]) return imgWait[ref];
+  imgWait[ref] = withTimeout(imgDb("readonly", function(st) { return st.get(ref); }), 3000).catch(function() { return null; }).then(function(d) {
+    if (d) { imgMem[ref] = d; return d; }
+    return kvGet(refKey(ref), 45000).then(function(v) {
+      if (!v || !v.data) throw new Error("absente");
+      putImage(ref, v.data);
+      return v.data;
+    });
+  });
+  var done = function() { delete imgWait[ref]; };
+  imgWait[ref].then(done, done);
+  return imgWait[ref];
+}
+
 /* ── Copie du groupe sur l'appareil (secours + modifs non envoyées) ── */
 function writeCache(code, data, base, dirty) {
   function pack(noMedia) {
     var strip = function(d) { return d && noMedia ? Object.assign({}, d, {recipeMedia: undefined}) : d; };
     return JSON.stringify({ts: Date.now(), dirty: !!dirty, noMedia: noMedia, data: strip(data), base: dirty ? strip(base) : null});
   }
-  var heavy = JSON.stringify(data.recipeMedia || {}).length > 500000;
-  try { window.localStorage.setItem(cacheKey(code), pack(heavy)); return true; } catch(e) {}
+  try { window.localStorage.setItem(cacheKey(code), pack(false)); return true; } catch(e) {}
   try { window.localStorage.setItem(cacheKey(code), pack(true)); return true; } catch(e) { return false; }
 }
 function readCache(code) {
@@ -497,7 +598,10 @@ function restoreBackup(gKey, id) {
       return addBackup(gKey, "avant-" + Date.now(), cur, "Avant restauration");
     }).then(function() {
       return kvSet(SKEY_GROUP_PREFIX + gKey, b.data);
-    }).then(function() { return b.data; });
+    }).then(function() {
+      Object.keys(mediaRefs(b.data)).forEach(function(r) { kvTouch(r, "persist"); });
+      return b.data;
+    });
   });
 }
 
@@ -511,7 +615,11 @@ function syncGroup(gKey, base, local) {
     if (same(merged, remote) || same(Object.assign({}, merged, {activeList: remote.activeList}), remote)) return merged;
     return dailyBackup(gKey, remote).then(function() {
       return kvSet(SKEY_GROUP_PREFIX + gKey, merged);
-    }).then(function() { return merged; });
+    }).then(function() {
+      var had = mediaRefs(remote), known = mediaRefs(base);
+      Object.keys(mediaRefs(merged)).forEach(function(r) { if (!had[r] && known[r]) kvTouch(r, "persist"); });
+      return merged;
+    });
   });
 }
 
@@ -1133,6 +1241,7 @@ function App() {
   var _aiPreview = useState(null); var aiPreview = _aiPreview[0]; var setAiPreview = _aiPreview[1];
   var _aiError = useState(""); var aiError = _aiError[0]; var setAiError = _aiError[1];
   var _loadState = useState("loading"); var loadState = _loadState[0]; var setLoadState = _loadState[1]; /* loading | ready | error | missing */
+  var _photoErr = useState(false); var photoErr = _photoErr[0]; var setPhotoErr = _photoErr[1];
   var _recDetailOpen = useState(null); var recDetailOpen = _recDetailOpen[0]; var setRecDetailOpen = _recDetailOpen[1];
   var _recCommentInput = useState(""); var recCommentInput = _recCommentInput[0]; var setRecCommentInput = _recCommentInput[1];
   var _recRatingFilter = useState(0); var recRatingFilter = _recRatingFilter[0]; var setRecRatingFilter = _recRatingFilter[1];
@@ -1162,6 +1271,7 @@ function App() {
     setLoaded(false);
     setLoadState("loading");
     setSyncStatus("idle");
+    setPhotoErr(false);
     function start(data, base) {
       ReactDOM.unstable_batchedUpdates(function() {
         applyData(data);
@@ -1215,26 +1325,33 @@ function App() {
     }
     s.busy = true;
     clearTimeout(s.retry);
+    var full = local;           /* avec les photos en attente */
+    local = withoutInline(full); /* ce qui part vers le serveur */
+    var prevBase = s.base;
     var changed = !same(local, s.base);
-    if (changed) {
-      setSyncStatus("saving");
-      if (s.base) writeCache(s.key, local, s.base, true);
-    }
+    if (changed) setSyncStatus("saving");
+    if (s.base && !same(full, s.base)) writeCache(s.key, full, s.base, true);
     syncGroup(s.key, s.base, local).then(function(merged) {
       s.busy = false;
       s.fails = 0;
       if (sess.current !== s) {
         /* L'utilisateur a changé d'espace entre-temps */
         var c = readCache(s.key);
-        if (c && c.dirty && same(c.data, JSON.parse(JSON.stringify(local)))) writeCache(s.key, merged, null, false);
+        if (c && c.dirty && local === full && same(c.data, JSON.parse(JSON.stringify(local)))) writeCache(s.key, merged, null, false);
         return;
       }
       s.base = merged;
       var now = latest.current;
-      var next = mergeSpace(local, merged, now);
+      var next = mergeSpace(full, mergeSpace(local, merged, full), now);
       if (!same(next, now)) ReactDOM.unstable_batchedUpdates(function() { applyData(next); });
-      var pending = !same(next, merged);
-      writeCache(s.key, next, merged, pending);
+      var pending = !same(withoutInline(next), merged);
+      writeCache(s.key, next, merged, !same(next, merged));
+      /* Photos retirées ici : effacées du serveur après 90 jours */
+      if (changed) {
+        var kept = Object.assign({}, mediaRefs(merged), mediaRefs(next)), mine = mediaRefs(local);
+        Object.keys(mediaRefs(prevBase)).forEach(function(r) { if (!kept[r] && !mine[r]) kvTouch(r, "expire"); });
+      }
+      sendPhotos(s);
       if (changed) flashSaved(); else setSyncStatus("idle");
       if (s.again || pending) { s.again = false; s.retry = setTimeout(saveNow, 500); }
     }).catch(function() {
@@ -1247,6 +1364,29 @@ function App() {
         setSyncStatus("err");
         s.retry = setTimeout(saveNow, Math.min(60000, 4000 * s.fails));
       }
+    });
+  }
+  /* Envoyer les photos en attente, une par une, sans bloquer le reste */
+  function sendPhotos(s) {
+    if (s.sending || sess.current !== s) return;
+    clearTimeout(s.photoRetry);
+    var item = inlineMedia(latest.current.recipeMedia)[0];
+    if (!item) { setPhotoErr(false); return; }
+    s.sending = true;
+    var ref = "img:" + s.key + ":" + gid() + gid();
+    kvSet(refKey(ref), {data: item}, 60000).then(function() {
+      s.sending = false;
+      s.photoFails = 0;
+      putImage(ref, item);
+      if (sess.current !== s) return;
+      setRecipeMedia(function(prev) { return mapMedia(prev, function(v) { return v === item ? ref : v; }); });
+      setTimeout(function() { sendPhotos(s); }, 50);
+    }).catch(function() {
+      s.sending = false;
+      s.photoFails = (s.photoFails || 0) + 1;
+      if (sess.current !== s) return;
+      setPhotoErr(true);
+      s.photoRetry = setTimeout(function() { sendPhotos(s); }, Math.min(60000, 5000 * s.photoFails));
     });
   }
   function flashSaved() {
@@ -1283,7 +1423,7 @@ function App() {
   /* Enregistrement automatique à chaque modification */
   useEffect(function() {
     var s = sess.current;
-    if (!loaded || !s || !s.ready || same(latest.current, s.base)) return;
+    if (!loaded || !s || !s.ready || (same(latest.current, s.base) && !(s.mode === "group" && inlineMedia(recipeMedia).length))) return;
     var timer = setTimeout(saveNow, 800);
     return function() { clearTimeout(timer); };
   }, [planner, recipes, catalogue, lists, activeList, profiles, themeId, recipeMedia, favorites, listTemplates, catFavorites, expenses, weekBudget, monthBudget, budgetSchedule, loaded]);
@@ -1851,6 +1991,12 @@ function App() {
       {loadState === "ready" && syncStatus === "err" && mode === "group" && (
         <div style={{background:WARN,color:"#fff",fontSize:12,fontWeight:700,textAlign:"center",padding:"8px 14px"}}>
           {"Hors connexion : vos modifications sont gardées sur cet appareil et seront envoyées automatiquement."}
+        </div>
+      )}
+
+      {loadState === "ready" && syncStatus !== "err" && photoErr && mode === "group" && (
+        <div style={{background:WARN,color:"#fff",fontSize:12,fontWeight:700,textAlign:"center",padding:"8px 14px"}}>
+          {"Une photo n'est pas encore envoyée : elle est gardée sur cet appareil, nouvel essai automatique."}
         </div>
       )}
 
@@ -2782,7 +2928,7 @@ function App() {
             scaledIngredients={scaledIngredients} catalogue={catalogue} curList={curList}
             addToList={addToList} askConfirm={askConfirm} setRecipes={setRecipes}
             setSelRec={setSelRec} setNewRec={setNewRec} toast={toast}
-            recipeMedia={recipeMedia} setRecipeMedia={setRecipeMedia}
+            recipeMedia={recipeMedia} setRecipeMedia={setRecipeMedia} shared={mode === "group"}
             renderStars={renderStars} getRecipeRating={getRecipeRating}
             getUserRating={getUserRating} setRecipeRating={setRecipeRating}
             addComment={addComment} deleteComment={deleteComment}
@@ -3797,6 +3943,45 @@ function FbPhoto(props) {
   );
 }
 
+/* Image enregistrée : en clair, ou référence chargée à la demande */
+function StoredImg(props) {
+  var _d = useState(null); var data = _d[0]; var setData = _d[1];
+  var _e = useState(""); var err = _e[0]; var setErr = _e[1];
+  var _n = useState(0); var tries = _n[0]; var setTries = _n[1];
+  useEffect(function() {
+    var live = true;
+    setErr("");
+    if (!isRef(props.src)) { setData(props.src); return; }
+    setData(imgMem[props.src] || null);
+    getImage(props.src).then(function(d) { if (live) setData(d); }).catch(function(e) {
+      if (live) setErr(e && e.message === "absente" ? "Photo introuvable" : "Photo indisponible. Toucher pour réessayer");
+    });
+    return function() { live = false; };
+  }, [props.src, tries]);
+  if (!data) {
+    return <div onClick={function(){setTries(tries + 1);}} style={{height:120,display:"flex",alignItems:"center",justifyContent:"center",textAlign:"center",padding:10,fontSize:12,fontWeight:700,color:props.color,background:"rgba(0,0,0,.06)",cursor:"pointer"}}>{err || "Chargement de la photo..."}</div>;
+  }
+  return (
+    <div style={{position:"relative"}}>
+      <img src={data} alt={props.alt} style={props.style} />
+      {props.shared && isInline(props.src) && <span style={{position:"absolute",left:8,bottom:8,background:"rgba(0,0,0,.6)",color:"#fff",borderRadius:10,padding:"3px 9px",fontSize:11,fontWeight:700}}>{"⏳ Envoi en attente"}</span>}
+    </div>
+  );
+}
+/* Fichier joint : chargé au premier appui, puis ouvert */
+function StoredFile(props) {
+  var f = props.file;
+  var _s = useState(isRef(f.data) ? (imgMem[f.data] || "") : f.data); var data = _s[0]; var setData = _s[1];
+  var _m = useState(""); var msg = _m[0]; var setMsg = _m[1];
+  if (data) return <a href={data} download={f.name} style={props.style}>{f.name}</a>;
+  return (
+    <span role="button" onClick={function(){
+      setMsg("chargement...");
+      getImage(f.data).then(function(d) { setData(d); }).catch(function() { setMsg("indisponible, réessayer"); });
+    }} style={Object.assign({cursor:"pointer"}, props.style)}>{f.name + " (" + (msg || "toucher pour charger") + ")"}</span>
+  );
+}
+
 function RecDetail(props) {
   var t = props.theme;
   var rec = props.rec;
@@ -3860,9 +4045,11 @@ function RecDetail(props) {
   function handleFile(e) {
     var file = e.target.files && e.target.files[0];
     if (!file) return;
-    readFile(file, function(data) {
+    var isImage = file.type.indexOf("image") === 0;
+    if (!isImage && file.size > 3000000) { props.toast("Fichier trop lourd : 3 Mo maximum", "err"); return; }
+    (isImage ? readImage : readFile)(file, function(data) {
       setMedia(function(m) {
-        var files = (m.files || []).concat([{name: file.name, type: file.type, data: data}]);
+        var files = (m.files || []).concat([{id: gid(), name: file.name, type: isImage ? "image/jpeg" : file.type, data: data}]);
         return Object.assign({}, m, {files: files});
       });
     });
@@ -3883,7 +4070,7 @@ function RecDetail(props) {
       {/* ── Photo principale ── */}
       {media.photo
         ? <div style={{position:"relative",marginBottom:14,borderRadius:16,overflow:"hidden"}}>
-            <img src={media.photo} alt={rec.name} style={{width:"100%",maxHeight:220,objectFit:"cover",display:"block"}} />
+            <StoredImg src={media.photo} shared={props.shared} color={t.text3} alt={rec.name} style={{width:"100%",maxHeight:220,objectFit:"cover",display:"block"}} />
             <button onClick={function(){setMedia(function(m){var x=Object.assign({},m); delete x.photo; return x;});}}
               style={{position:"absolute",top:8,right:8,background:"rgba(0,0,0,.5)",color:"#fff",border:"none",borderRadius:20,width:28,height:28,cursor:"pointer",fontSize:14,fontWeight:900}}>✕</button>
           </div>
@@ -3942,7 +4129,7 @@ function RecDetail(props) {
             </div>
             {stepPhoto &&
               <div style={{position:"relative",marginTop:8,borderRadius:10,overflow:"hidden"}}>
-                <img src={stepPhoto} alt={"Étape "+(i+1)} style={{width:"100%",maxHeight:160,objectFit:"cover",display:"block"}} />
+                <StoredImg src={stepPhoto} shared={props.shared} color={t.text3} alt={"Étape "+(i+1)} style={{width:"100%",maxHeight:160,objectFit:"cover",display:"block"}} />
                 <button onClick={function(){setMedia(function(m){ var sp=Object.assign({},m.stepPhotos||{}); delete sp[i]; return Object.assign({},m,{stepPhotos:sp}); });}}
                   style={{position:"absolute",top:6,right:6,background:"rgba(0,0,0,.5)",color:"#fff",border:"none",borderRadius:20,width:24,height:24,cursor:"pointer",fontSize:12,fontWeight:900}}>✕</button>
               </div>
@@ -4017,7 +4204,7 @@ function RecDetail(props) {
         return (
           <div key={i} style={{display:"flex",alignItems:"center",gap:10,padding:"9px 12px",background:t.bg,borderRadius:10,marginBottom:6,boxShadow:nSm(t)}}>
             <span style={{fontSize:20}}>{isPdf?"📄":isImg?"🖼":"📎"}</span>
-            <a href={f.data} download={f.name} style={{flex:1,fontSize:13,fontWeight:600,color:t.acc,textDecoration:"none",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{f.name}</a>
+            <StoredFile key={f.data} file={f} style={{flex:1,fontSize:13,fontWeight:600,color:t.acc,textDecoration:"none",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}/>
             <button onClick={function(){removeFile(i);}} style={{background:"none",border:"none",cursor:"pointer",color:t.text3,fontSize:16,padding:4}}>✕</button>
           </div>
         );
